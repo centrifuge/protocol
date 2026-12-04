@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {EndToEndFlows} from "./EndToEnd.t.sol";
 import {IntegrationConstants} from "./utils/IntegrationConstants.sol";
 
+import {IERC20} from "../../src/misc/interfaces/IERC20.sol";
 import {CastLib} from "../../src/misc/libraries/CastLib.sol";
 
 import {PoolId} from "../../src/core/types/PoolId.sol";
@@ -22,8 +23,13 @@ import {RequestCallbackMessageLib} from "../../src/vaults/messaging/libraries/Re
 import {IShareTokenHook} from "../../src/token/hooks/interfaces/IShareTokenHook.sol";
 import {UpdateRestrictionMessageLib} from "../../src/token/hooks/libraries/UpdateRestrictionMessageLib.sol";
 
-import {IAsyncVault, IVaultErrors} from "../../src/vaults/interfaces/IAsyncVault.sol";
+import {IAsyncVault, IVaultErrors, VaultPlugins} from "../../src/vaults/interfaces/IAsyncVault.sol";
 import {IOrderBook, OrderBookAction, Cancellation} from "../../src/vaults/hub/interfaces/IOrderBook.sol";
+import {
+    IInstantPolicy,
+    IRequestPolicy,
+    IReserveInstantPolicy
+} from "../../src/vaults/policies/interfaces/IVaultPlugins.sol";
 
 import {Vm} from "forge-std/Vm.sol";
 
@@ -335,6 +341,110 @@ contract AsyncLifecycleRegressionTest is SecurityRegressionsBase {
 ///      wischli blocker 2).
 /// forge-config: default.isolate = true
 contract ShareCustodyRegressionTest is SecurityRegressionsBase {
+    /// @dev An instant-only vault (no request policy) holding INVESTOR_A's shares, with BOB a member.
+    function _instantOnlyHolding() internal returns (IAsyncVault vault, IShareToken share, uint256 shares) {
+        _setUpPool(true);
+        VaultPlugins memory plugins = _defaultPlugins();
+        plugins.instantPolicy = IInstantPolicy(address(s.reserveInstantPolicy));
+        plugins.requestPolicy = IRequestPolicy(address(0));
+        vault = _deployVaultWith(plugins);
+        lastInstantVault = address(vault);
+        _configureInstantLane(USDC_AMOUNT_1 * 10, 0, 0, address(0));
+        share = IShareToken(vault.share());
+        _member(INVESTOR_A);
+        _member(BOB);
+
+        vm.startPrank(INVESTOR_A);
+        s.usdc.approve(address(vault), USDC_AMOUNT_1);
+        shares = vault.deposit(USDC_AMOUNT_1, INVESTOR_A);
+        vm.stopPrank();
+    }
+
+    /// @dev On a vault with no request policy a spender exits for the owner, and only the share allowance gates it:
+    ///      none, or less than the burn, is refused by the token, and each exit spends exactly the shares it burns.
+    function testASpenderExitsAnInstantOnlyVaultOnlyWithinItsAllowance() public {
+        (IAsyncVault vault, IShareToken share, uint256 shares) = _instantOnlyHolding();
+        uint256 part = shares / 4;
+
+        vm.prank(BOB);
+        vm.expectRevert(IERC20.InsufficientAllowance.selector);
+        vault.redeem(part, BOB, INVESTOR_A);
+
+        vm.prank(INVESTOR_A);
+        share.approve(BOB, part - 1);
+        vm.prank(BOB);
+        vm.expectRevert(IERC20.InsufficientAllowance.selector);
+        vault.redeem(part, BOB, INVESTOR_A);
+
+        vm.prank(INVESTOR_A);
+        share.approve(BOB, 2 * part);
+        vm.prank(BOB);
+        vault.redeem(part, BOB, INVESTOR_A);
+        assertEq(share.allowance(INVESTOR_A, BOB), part, "redeem spent the shares it burned");
+        assertEq(share.balanceOf(INVESTOR_A), shares - part, "the owner's shares burned");
+
+        vm.prank(BOB);
+        uint256 burned = vault.withdraw(USDC_AMOUNT_1 / 10, BOB, INVESTOR_A);
+        assertGt(burned, 0);
+        assertEq(share.allowance(INVESTOR_A, BOB), part - burned, "withdraw spent the shares it burned");
+        assertEq(share.balanceOf(INVESTOR_A), shares - part - burned, "the owner's shares burned");
+        assertEq(share.balanceOf(BOB), 0, "the spender's own shares are untouched");
+    }
+
+    /// @dev An allowance exit is the owner's trade: the role checks name the owner, so a member spending a frozen
+    ///      owner's allowance is refused although the spender itself passes them.
+    function testAMemberCannotExitAFrozenOwnersSharesByAllowance() public {
+        (IAsyncVault vault, IShareToken share, uint256 shares) = _instantOnlyHolding();
+        vm.prank(INVESTOR_A);
+        share.approve(BOB, shares);
+        _freeze(INVESTOR_A);
+
+        vm.startPrank(BOB);
+        vm.expectRevert(ITransferHook.TransferBlocked.selector);
+        vault.redeem(shares / 2, BOB, INVESTOR_A);
+        vm.expectRevert(ITransferHook.TransferBlocked.selector);
+        vault.withdraw(USDC_AMOUNT_1 / 10, BOB, INVESTOR_A);
+        vm.stopPrank();
+        assertEq(share.balanceOf(INVESTOR_A), shares, "the frozen owner's shares stayed put");
+    }
+
+    /// @dev A gated redeem lane allowlists the account whose shares exit, so an allowance spender exits only for
+    ///      an allowlisted owner, whether or not it is listed itself. An off-list owner has no capacity, which the vault
+    ///      checks before the policy's hook, so its exit is refused there.
+    function testAGatedRedeemLaneAllowlistsTheOwnerOnAnAllowanceExit() public {
+        (IAsyncVault vault, IShareToken share, uint256 shares) = _instantOnlyHolding();
+        _instantPolicyCall(
+            IReserveInstantPolicy.ConfigKind.Terms,
+            abi.encode(address(0), uint16(0), uint16(0), true, false, true, USDC_AMOUNT_1 * 10)
+        );
+        _instantPolicyCall(IReserveInstantPolicy.ConfigKind.Redeemer, abi.encode(BOB, true));
+        vm.prank(INVESTOR_A);
+        share.approve(BOB, shares);
+
+        vm.prank(BOB);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        vault.withdraw(USDC_AMOUNT_1 / 10, BOB, INVESTOR_A);
+
+        _instantPolicyCall(IReserveInstantPolicy.ConfigKind.Redeemer, abi.encode(BOB, false));
+        _instantPolicyCall(IReserveInstantPolicy.ConfigKind.Redeemer, abi.encode(INVESTOR_A, true));
+        vm.prank(BOB);
+        uint256 burned = vault.withdraw(USDC_AMOUNT_1 / 10, BOB, INVESTOR_A);
+        assertEq(share.balanceOf(INVESTOR_A), shares - burned, "the allowlisted owner's shares exited");
+    }
+
+    function _instantPolicyCall(IReserveInstantPolicy.ConfigKind kind, bytes memory args) internal {
+        vm.prank(FM);
+        h.hub.managerCall{value: sameChainCall() ? 0 : GAS}(
+            POOL_A,
+            s.centrifugeId,
+            CastLib.toBytes32(address(s.reserveInstantPolicy)),
+            abi.encode(kind, lastInstantVault, args),
+            EXTRA_GAS,
+            0,
+            REFUND
+        );
+    }
+
     function _fulfilledDeposit(bool sameChain, bool freezeOnly) internal returns (IAsyncVault vault, uint128 shares) {
         _setUpPool(sameChain);
         if (freezeOnly) _useHook(address(s.freezeOnlyHook));

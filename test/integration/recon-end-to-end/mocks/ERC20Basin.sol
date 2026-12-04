@@ -8,13 +8,23 @@ import {IGroveBasinLike} from "../../../../src/vaults/liquidity/interfaces/IBasi
 /// @dev Stands in for the Grove basin with a real token balance. What it advertises and what it can pay
 ///      are set separately, so the fuzzer can make a quote the venue then fails to honour.
 contract ERC20Basin is IGroveBasinLike {
+    bytes32 public constant LIQUIDITY_PROVIDER_ROLE = keccak256("LIQUIDITY_PROVIDER_ROLE");
+
     ERC20 public immutable asset;
-    address public immutable liquidityProvider;
     uint256 public advertised;
+    mapping(bytes32 => mapping(address => bool)) public hasRole;
+    mapping(address provider => mapping(address asset => bool)) public lpAssetAllowed;
 
     constructor(ERC20 asset_, address liquidityProvider_) {
         asset = asset_;
-        liquidityProvider = liquidityProvider_;
+        setLiquidityProvider(liquidityProvider_, true, true);
+    }
+
+    /// @dev The public basin's role model, for its one asset: any number of providers, and the asset allowed per
+    ///      address, which a route needs to withdraw and no role.
+    function setLiquidityProvider(address provider, bool isDepositor, bool allowed) public {
+        hasRole[LIQUIDITY_PROVIDER_ROLE][provider] = isDepositor;
+        lpAssetAllowed[provider][address(asset)] = allowed;
     }
 
     function advertise(uint256 amount) external {
@@ -26,7 +36,8 @@ contract ERC20Basin is IGroveBasinLike {
         return (assets, assets);
     }
 
-    function withdraw(address, address receiver, uint256 max) external returns (uint256 paid) {
+    function withdraw(address asset_, address receiver, uint256 max) external returns (uint256 paid) {
+        require(lpAssetAllowed[msg.sender][asset_], "withdraw not allowed");
         uint256 balance = asset.balanceOf(address(this));
         paid = balance < max ? balance : max;
         asset.transfer(receiver, paid);

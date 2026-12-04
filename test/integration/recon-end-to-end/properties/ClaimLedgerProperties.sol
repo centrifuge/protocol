@@ -29,6 +29,27 @@ abstract contract ClaimLedgerProperties is ActorClaimProperties {
         }
     }
 
+    /// @dev The ERC-7540 request views read the unit the ledger does not keep (deposit assets, redeem shares), which a
+    ///      claim takes only beside the ledger's own: a controller with no share claimable has no deposit assets
+    ///      claimable, and one with no asset claimable no redeem shares. A claim between two folds of a slice can
+    ///      leave the ledger holding the other unit alone, and a view that reported it promised a claim that reverts.
+    ///      Refunds count in `claimableMint`/`claimableWithdraw` only, so it is an implication, not an equivalence.
+    function property_claimableRequestsNeedTheLedgerUnit() public {
+        for (uint8 v; v < vaults.length; v++) {
+            for (uint256 a; a < actors.length; a++) {
+                address actor = actors[a];
+                t(
+                    vaults[v].claimableDepositRequest(0, actor) == 0 || vaults[v].claimableMint(actor) != 0,
+                    "deposit assets claimable with no share claimable"
+                );
+                t(
+                    vaults[v].claimableRedeemRequest(0, actor) == 0 || vaults[v].claimableWithdraw(actor) != 0,
+                    "redeem shares claimable with no asset claimable"
+                );
+            }
+        }
+    }
+
     /// @dev Counts what a claim made through a path that does not measure it itself paid to `who`: the shares and
     ///      assets its balances gained since `sharesBefore` and `assetsBefore`. `who` is the controller whose ledger the
     ///      claim drew on, and the receiver.

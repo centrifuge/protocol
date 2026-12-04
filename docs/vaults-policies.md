@@ -102,8 +102,9 @@ Not supported:
 
 ERC-8161 transfers, by contrast, are supported at the **contribution level** (the single
 pro-rata settlement model made every request a bucket contribution): `transferDepositRequest`/
-`transferRedeemRequest` fold the sender's earned slice into their own ledger, then move only the
-unsettled remainder and its folded snapshot to the new controller. This works for a contributor
+`transferRedeemRequest` fold the sender's earned slice into their own ledger, then move only what is
+still pending (the unsettled remainder and any filled slice too small to credit yet) and its folded
+snapshot to the new controller. This works for a contributor
 inside a shared bucket too, and `PerPeriodPolicy` supports it: buckets are keyed by window and side
 rather than by controller, so a transfer needs no policy state and the bucket's `total` is untouched.
 `PerInvestorPolicy` declines transfers, because it resolves every later request from a controller to
@@ -115,21 +116,27 @@ unbatched one still folds as it settles.
 
 ## Instant policies (`IInstantPolicy`)
 
-The hooks receive `(vault, sender, receiver, assets, exactOut)` where `sender` is the vault's caller
-(the payer on deposit, the share owner on redeem); deposit capacity is keyed by receiver and
-redeem capacity by owner, matching ERC-4626 `maxDeposit(receiver)`/`maxRedeem(owner)`. A policy
-that gates on the caller (`ReserveInstantPolicy`'s per-lane allowlist) can only enforce in the
-mutating hooks, which is where the caller is visible. Its deposit view quotes the lane and stays
+The hooks receive `(vault, sender, receiver, assets, exactOut)` where `sender` is the account trading:
+on deposit the vault's caller, the payer; on redeem the owner of the shares that exit, which is the caller or,
+on a vault with no request policy, the owner an allowance spender redeems for. Deposit capacity is keyed by
+receiver and redeem capacity by owner, matching ERC-4626 `maxDeposit(receiver)`/`maxRedeem(owner)`. A policy
+that gates on `sender` (`ReserveInstantPolicy`'s per-lane allowlist) can only enforce in the
+mutating hooks, which is where it is visible. Its deposit view quotes the lane and stays
 caller-agnostic: a view keyed by the receiver cannot see the caller, and gating on it would close the lane
-for the investor a front-door router deposits for. Its redeem view is keyed by the owner, who is the caller on
-every instant exit, so it reports nothing for an owner off a gated redeemer allowlist.
+for the investor a front-door router deposits for. Its redeem view is keyed by the owner, the account the redeem
+lane gates, so it reports nothing for an owner off a gated redeemer allowlist. The deposit lane is caller-keyed
+and the redeem lane owner-keyed, so a front-door router exits its users through a gated redeem lane by holding
+the shares it redeems (the router is the owner), not by spending their allowance: an allowance exit is the
+owner's trade, priced and gated for the owner, and the hooks never see the spender.
 
 Fees are signed, and the recipient decides where a positive fee goes:
 
 - **Positive, with a recipient:** paid to it.
-- **Positive, with no recipient (`address(0)`):** retained in the escrow for the existing holders, backing no
-  shares. The vault's `InstantFees` event reports it as `retainedAssets`, with the caller, the shares traded and
-  the prices of the trade.
+- **Positive, with no recipient (`address(0)`):** retained in the escrow, backing no shares, so it accrues to
+  every holder pro rata. On a deposit that includes the depositor's new shares, so a deposit large against the
+  supply takes part of its own fee back; a pool that wants the whole fee kept from the payer pays it to a
+  recipient. The vault's `InstantFees` event reports it as `retainedAssets`, with the trader, the shares traded
+  and the prices of the trade.
 - **Negative (a rebate):** pulled from `feeRecipient`, which is then the fee *source* and must have approved the
   vault. It is folded into the conversion on deposits and paid on top of the payout on redemptions, so a rebate
   is funded by that pot, never by the pool, and it needs a non-zero recipient (`InvalidFeeRecipient`). No shipped
@@ -144,9 +151,13 @@ the exact-out entrypoints (`mint`, `withdraw`) `exactOut` tells the policy it wa
 `ReserveInstantPolicy` grosses up at its rate, so `withdraw(x)` and `redeem(previewWithdraw(x))` cost the same.
 
 The vault decides which calls reach these hooks: a call is instant only when the caller is the controller and
-has nothing claimable and nothing pending on that side. Operators can only claim, and the 3-argument
+has nothing claimable and nothing pending on that side, or on a vault with no request policy when a caller exits for
+the owner on its share allowance. Otherwise operators can only claim, and the 3-argument
 `deposit` and `mint` never take the instant lane. Pending is the controller's total, so a sponsor's pending position
-closes the lane like an own request, and a position evicted from the fold horizon keeps holding it. The routing decides
+closes the lane like an own request, and a position evicted from the fold horizon keeps holding it. A cancelled batch
+outside the horizon is the exception: its refund is credited to the other side only by `foldRequest`, so until it is
+folded that side's lane can still open and the owner's exit, 2-argument or `withdraw(assets, owner, owner)`, trades
+instantly, paying the spread (without an instant lane it reverts instead). The routing decides
 a call's lane, not what a holder may do across calls, so a rule that must hold (a round-trip guard, a per-period cap)
 gates in the policy, composed with the request policy.
 
@@ -188,14 +199,20 @@ nothing is a valid no-op, but a `forward` that reverts blocks instant deposits a
 the hub settlement. The cost of provided liquidity is priced as an exit fee by a
 composed instant policy. Routes that monetize pool assets receive them through a
 balance-sheet manager parking/approving funds under pool policy, never through protocol
-permissions. The vault notes every draw as a plain inflow, so a route whose draw is a loan books
-the debt itself, as liability `AccountingToken`s deposited into the escrow in the same transaction
+permissions. A route books the cash it draws itself (`noteDeposit`), before it calls code it does not
+control, and a route whose draw is a loan books the debt beside it, as liability `AccountingToken`s deposited into the escrow in the same transaction
 (`BasinLiquidityRoute`), which keeps NAV per share unchanged by the draw.
 
 A route must be set up before it works: `BasinLiquidityRoute` and `VaultLiquidityRoute` need the manager role
 on the pool (and Basin the accounting token's minter role and a spoke policy that admits it); without them
 `available` reads zero and instant exits revert. `VaultLiquidityRoute` also needs the underlying pool's consent to
-each routing vault by name, since the route is one controller per underlying vault shared by every pool. The vault caps nothing a route does, except that
+each routing vault by name, since the route is one controller per underlying vault shared by every pool. An
+underlying pool consents only while its instant policy never rebates a redemption: the route sizes its release on
+`previewWithdraw`, which drops a rebate, so every draw on a rebating underlying reverts `ExcessShares` while
+`available` still counts it. The same sharing reaches the underlying's instant policy: every routing pool exits there
+as the route, one owner, so a per-owner limit on the underlying (a window, a once-per-owner exit) is one limit for all
+of them, and one pool's exit can close it for the rest until it resets. An underlying meant to be routed to keys such a
+limit on something other than the owner, or is not routed to. The vault caps nothing a route does, except that
 `VaultLiquidityRoute` bounds each underlying quote at `QUOTE_GAS` (400k), the one place the stack caps gas; capacity is also clamped to what converts.
 
 Supported:

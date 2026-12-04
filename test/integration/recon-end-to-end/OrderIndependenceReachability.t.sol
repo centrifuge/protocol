@@ -121,7 +121,7 @@ contract OrderIndependenceReachability is FoundryHarness {
         assertEq(block.timestamp, timeBefore, "the handler left time moved");
         _assertNoFailures();
 
-        Rescue memory s = _afterPolicySwap(3, swap);
+        Rescue memory s = _afterPolicySwap(3, swap, type(uint256).max);
         console.log("incomplete/blocked/over", s.incomplete ? 1 : 0, s.blocked, _overReserved() ? 1 : 0);
         console.log("filled/cancelled/exits", s.filled, s.cancelled, s.exits);
         _assertNoFailures();

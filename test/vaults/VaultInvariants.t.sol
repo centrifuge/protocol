@@ -352,7 +352,7 @@ contract VaultInvariantHandler is Test {
         }
     }
 
-    /// @dev ERC-8161: hands the unsettled remainder of a request to another controller. The vault folds
+    /// @dev ERC-8161: hands what is still pending of a request to another controller. The vault folds
     ///      the sender out first, so only what is still pending moves.
     function transferRequest(uint256 fromSeed, uint256 toSeed, uint256 bucketSeed) external {
         uint96 localId = _bucket(bucketSeed);
@@ -547,6 +547,23 @@ contract VaultInvariantHandler is Test {
             }
             require(stakes <= b.total, "stakes exceed the bucket's denominator");
             require(b.queued <= BucketReference.outstanding(b), "less outstanding than queued");
+        }
+    }
+
+    /// @dev The request views read the unit a ledger does not keep (deposit assets, redeem shares), and a claim can
+    ///      take it only beside the ledger's own unit: one with nothing of the ledger's unit claimable has none of
+    ///      the other either. Refunds count in the ledger-unit views only, so this is an implication, not an iff.
+    function checkClaimableViews() external view {
+        for (uint256 i; i < actors.length; i++) {
+            address who = actors[i];
+            require(
+                v.claimableDepositRequest(0, who) == 0 || v.claimableMint(who) != 0,
+                "deposit assets are claimable with no share claimable"
+            );
+            require(
+                v.claimableRedeemRequest(0, who) == 0 || v.claimableWithdraw(who) != 0,
+                "redeem shares are claimable with no asset claimable"
+            );
         }
     }
 
@@ -748,7 +765,13 @@ abstract contract VaultInvariantsBase is Test {
         assertEq(handler.broken(), "", "a full claim failed");
     }
 
+    /// @dev No request view reports a claim in the other unit that no claim can take.
+    function invariant_theClaimableViewsAgree() public view {
+        handler.checkClaimableViews();
+    }
+
     function _checkAll() internal view {
+        invariant_theClaimableViewsAgree();
         invariant_theRedeemLedgerIsBackedByTheReservation();
         invariant_theDepositLedgerIsBackedByParkedShares();
         invariant_nothingIsPaidOutThatWasNotPaidIn();
@@ -861,6 +884,49 @@ contract VaultInvariantsPerPeriodTest is VaultInvariantsBase {
     function testSharedWindowsAreReached() public {
         testTheInvariantsAreNotVacuous();
         assertGt(handler.sharedSettlements(), 0, "a settlement landed on a shared window");
+    }
+
+    /// @dev A claim between two fills of a shared window, the second adding only the unit the ledger does not keep:
+    ///      the state `invariant_theClaimableViewsAgree` is about, which a random sequence rarely reaches. Alice
+    ///      (actor 0) holds 2 wei of each window against Bob's 1e18 + 1, and the first fill gives her slice 1 of each
+    ///      unit, which she claims; the second adds a deposit asset with no share and a redeem share with no asset.
+    function testAClaimBetweenFillsKeepsTheClaimableViewsInAgreement() public {
+        address alice = handler.actors(0);
+        uint128 half = 5e17 + 3;
+
+        handler.requestDeposit(0, 8);
+        handler.requestDeposit(1, 1e18 + 1);
+        _closeWindows();
+        handler.settleDeposit(_bucketOf(alice, true), half, half);
+        handler.claimDeposit(0, 0);
+        handler.settleDeposit(_bucketOf(alice, true), 0, 1);
+        handler.foldRequest(0, _bucketOf(alice, true));
+        assertEq(handler.depositClaims(), 1, "alice claimed between the fills");
+        _checkAll();
+
+        // Shares for the redemption to burn, in a window of carol's own.
+        handler.requestDeposit(2, 1e24);
+        _closeWindows();
+        handler.settleDeposit(_bucketOf(handler.actors(2), true), 0, 1e24);
+
+        handler.requestRedeem(0, 8);
+        handler.requestRedeem(1, 1e18 + 1);
+        _closeWindows();
+        handler.settleRedeem(_bucketOf(alice, false), half, half);
+        handler.claimRedeem(0, 0);
+        handler.settleRedeem(_bucketOf(alice, false), 0, 1);
+        handler.foldRequest(0, _bucketOf(alice, false));
+        assertEq(handler.redeemClaims(), 1, "alice claimed between the fills");
+        _checkAll();
+    }
+
+    /// @dev The handler's index of the bucket on a side that `who` still holds a stake in.
+    function _bucketOf(address who, bool isDeposit) internal view returns (uint256 i) {
+        for (; i < handler.bucketCount(); i++) {
+            uint96 localId = handler.openBuckets(i);
+            if (handler.isDepositBucket(localId) == isDeposit && v.contribution(localId, who).amount != 0) return i;
+        }
+        revert("no bucket");
     }
 }
 

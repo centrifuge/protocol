@@ -11,8 +11,12 @@ import {RequestId} from "../../src/core/types/RequestId.sol";
 import {ISpokeRegistry} from "../../src/core/spoke/interfaces/ISpokeRegistry.sol";
 
 import {IVaultRouter} from "../../src/vaults/interfaces/IVaultRouter.sol";
-import {IReserveInstantPolicy} from "../../src/vaults/policies/interfaces/IVaultPlugins.sol";
-import {IAsyncVault, IVaultErrors, IVaultEvents} from "../../src/vaults/interfaces/IAsyncVault.sol";
+import {IAsyncVault, IVaultErrors, IVaultEvents, VaultPlugins} from "../../src/vaults/interfaces/IAsyncVault.sol";
+import {
+    IInstantPolicy,
+    IRequestPolicy,
+    IReserveInstantPolicy
+} from "../../src/vaults/policies/interfaces/IVaultPlugins.sol";
 
 import {Vm} from "forge-std/Vm.sol";
 
@@ -83,6 +87,37 @@ contract VaultRouterTest is EndToEndFlows {
         vm.prank(ANY);
         vm.expectRevert(IVaultRouter.InvalidSender.selector);
         s.vaultRouter.claimDeposit(vault, ANY, INVESTOR_A);
+    }
+
+    /// @dev A vault with no request policy has no claims: its 3-argument `withdraw` is an instant exit spending the
+    ///      caller's share allowance. A holder who made the router its operator and left it an allowance (from
+    ///      `crosschainTransferShares`) would otherwise be forced out by anyone, paying the exit fee.
+    function testNobodyClaimsForSomeoneElseOnAVaultWithoutRequests() public {
+        (IAsyncVault vault, IShareToken share, address feeRecipient) = _holderOfAVaultWithoutRequests();
+        uint256 shares = share.balanceOf(INVESTOR_A);
+
+        vm.prank(ANY);
+        vm.expectRevert(IVaultRouter.InvalidSender.selector);
+        s.vaultRouter.claimRedeem(vault, INVESTOR_A, INVESTOR_A);
+
+        assertEq(share.balanceOf(INVESTOR_A), shares, "the holder kept their shares");
+        assertEq(s.usdc.balanceOf(feeRecipient), 0, "no exit fee was charged");
+    }
+
+    /// @dev A frontend batching `claimRedeem` across vaults would otherwise sell the holder's own balance.
+    function testTheControllerClaimsNothingOnAVaultWithoutRequests() public {
+        (IAsyncVault vault, IShareToken share, address feeRecipient) = _holderOfAVaultWithoutRequests();
+        uint256 shares = share.balanceOf(INVESTOR_A);
+
+        vm.startPrank(INVESTOR_A);
+        vm.expectRevert(IVaultRouter.InvalidSender.selector);
+        s.vaultRouter.claimRedeem(vault, ANY, INVESTOR_A);
+        vm.expectRevert(IVaultRouter.InvalidSender.selector);
+        s.vaultRouter.claimDeposit(vault, ANY, INVESTOR_A);
+        vm.stopPrank();
+
+        assertEq(share.balanceOf(INVESTOR_A), shares, "the holder kept their shares");
+        assertEq(s.usdc.balanceOf(feeRecipient), 0, "no exit fee was charged");
     }
 
     function testRequestRedeemThenAnyoneClaimsForTheInvestor() public {
@@ -432,6 +467,30 @@ contract VaultRouterTest is EndToEndFlows {
     }
 
     /// @dev The request id of the last flush since logs were last read, as the OrderBook knows it.
+    /// @dev INVESTOR_A holds instant-deposited shares on a vault with no request policy, has made the router its
+    ///      operator and left it a share allowance, as `crosschainTransferShares` needs.
+    function _holderOfAVaultWithoutRequests()
+        internal
+        returns (IAsyncVault vault, IShareToken share, address feeRecipient)
+    {
+        VaultPlugins memory plugins = _defaultPlugins();
+        plugins.instantPolicy = IInstantPolicy(address(s.reserveInstantPolicy));
+        plugins.requestPolicy = IRequestPolicy(address(0));
+        vault = _deployVaultWith(plugins);
+        lastInstantVault = address(vault);
+        feeRecipient = makeAddr("feeRecipient");
+        _configureInstantLane(USDC_AMOUNT_1 * 10, 0, 100, feeRecipient);
+
+        share = IShareToken(vault.share());
+        _addMember(INVESTOR_A);
+        vm.startPrank(INVESTOR_A);
+        s.usdc.approve(address(vault), USDC_AMOUNT_1);
+        vault.deposit(USDC_AMOUNT_1, INVESTOR_A);
+        share.approve(address(s.vaultRouter), type(uint256).max);
+        vault.setOperator(address(s.vaultRouter), true);
+        vm.stopPrank();
+    }
+
     function _lastRequestId(IAsyncVault) internal returns (uint256 requestId) {
         Vm.Log[] memory logs = vm.getRecordedLogs();
         for (uint256 i; i < logs.length; i++) {

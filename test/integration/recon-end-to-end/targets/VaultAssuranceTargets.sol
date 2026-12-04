@@ -154,8 +154,8 @@ abstract contract VaultAssuranceTargets is StandardsTargets {
                 continue;
             }
             if (!_oracleValid()) continue;
-            uint256[2] memory assets = [uint256(1), 1e6];
-            uint256[2] memory shares = [uint256(1), 1e18];
+            uint256[2] memory assets = [uint256(1), ONE_ASSET];
+            uint256[2] memory shares = [uint256(1), ONE_SHARE];
             for (uint256 i; i < 2; i++) {
                 (bool okD,) = _probe(vault, vault.previewDeposit.selector, assets[i]);
                 (bool okW,) = _probe(vault, vault.previewWithdraw.selector, assets[i]);
@@ -230,7 +230,11 @@ abstract contract VaultAssuranceTargets is StandardsTargets {
         uint256 max = isDeposit
             ? (flag ? vault.maxMint(actor) : vault.maxDeposit(actor))
             : (flag ? vault.maxWithdraw(actor) : vault.maxRedeem(actor));
-        if (max >= type(uint64).max) return;
+        // `uint64.max` units at the default decimals (6 for assets, 18 for shares): the same token amount in every profile
+        uint256 ceiling = isDeposit != flag
+            ? uint256(type(uint64).max) * ONE_ASSET / 1e6
+            : uint256(type(uint64).max) * ONE_SHARE / 1e18;
+        if (max >= ceiling) return;
 
         uint256 amount = 1;
         if (max != 0) amount = !isDeposit && !flag ? _pastRedeemMax(vault, actor, max) : max + 1;
@@ -552,10 +556,11 @@ abstract contract VaultAssuranceTargets is StandardsTargets {
         }
     }
 
-    /// @dev ERC-20 allowance on `requestRedeem`, the one place the vault honours it (ERC-4626's allowance flow for
-    ///      `withdraw` and `redeem` is declined, `SPECIFICATION.md`): a spender that is no operator redeems an owner's
-    ///      shares up to its allowance, spending exactly that much unless the allowance is unlimited, and is refused
-    ///      above it. The controller is the owner, on a vault without an instant lane, where no sponsor rule applies.
+    /// @dev ERC-20 allowance on `requestRedeem`, the one place a vault with a request policy honours it (only a vault
+    ///      with none takes ERC-4626's allowance flow for `withdraw` and `redeem`): a spender that is no operator
+    ///      redeems an owner's shares up to its allowance, spending exactly that much unless the allowance is
+    ///      unlimited, and is refused above it. The controller is the owner, on a vault without an instant lane,
+    ///      where no sponsor rule applies.
     function vault_allowanceRequestRedeem(
         uint256 ownerSeed,
         uint256 spenderSeed,
@@ -733,7 +738,7 @@ abstract contract VaultAssuranceTargets is StandardsTargets {
     ///      (`property_escrowBalanceMatchesHoldingTotal`).
     function vault_donate(uint256 amountSeed) public updateGhosts(OpType.USER) {
         bytes32 before = _quoteDigest();
-        uint256 amount = between(amountSeed, 1, 1_000e6);
+        uint256 amount = between(amountSeed, 1, 1_000 * uint256(ONE_ASSET));
         usdc.mint(address(_escrow(poolA)), amount);
         ghost_donatedToEscrow += amount;
         t(_quoteDigest() == before, "a donation to the escrow changed what a vault quotes or offers");
@@ -757,7 +762,9 @@ abstract contract VaultAssuranceTargets is StandardsTargets {
         for (uint256 v; v < vaults.length; v++) {
             address vault = address(vaults[v]);
             digest = keccak256(abi.encode(digest, vaults[v].totalAssets(), vaults[v].pricePerShare()));
-            digest = keccak256(abi.encode(digest, vaults[v].convertToShares(1e6), vaults[v].convertToAssets(1e18)));
+            digest = keccak256(
+                abi.encode(digest, vaults[v].convertToShares(ONE_ASSET), vaults[v].convertToAssets(ONE_SHARE))
+            );
             for (uint256 a; a < actors.length; a++) {
                 for (uint256 i; i < 4; i++) {
                     (bool ok, uint256 value) = _staticQuote(vault, maxes[i], uint256(uint160(actors[a])));
@@ -765,7 +772,7 @@ abstract contract VaultAssuranceTargets is StandardsTargets {
                 }
             }
             for (uint256 i; i < 4; i++) {
-                (bool ok, uint256 value) = _probe(vaults[v], previews[i], i % 2 == 0 ? 1e6 : 1e18);
+                (bool ok, uint256 value) = _probe(vaults[v], previews[i], i % 2 == 0 ? ONE_ASSET : ONE_SHARE);
                 digest = keccak256(abi.encode(digest, ok, value));
             }
         }

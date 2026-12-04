@@ -36,7 +36,8 @@ interface IVaultRouter is IMulticall {
     /// @param  owner User from which to transfer the assets, either msg.sender or the VaultRouter
     function deposit(IAsyncVault vault, uint256 assets, address receiver, address owner) external payable;
 
-    /// @notice Claims all of `controller`'s claimable shares to `receiver`.
+    /// @notice Claims all of `controller`'s claimable shares to `receiver`. Reverts `InvalidSender` on a vault with no
+    ///         request policy, which has no claims.
     function claimDeposit(IAsyncVault vault, address receiver, address controller) external payable;
 
     //----------------------------------------------------------------------------------------------
@@ -46,7 +47,8 @@ interface IVaultRouter is IMulticall {
     /// @notice Check `IERC7540Redeem.requestRedeem`, with `owner` and `controller` as for `requestDeposit`.
     function requestRedeem(IAsyncVault vault, uint256 amount, address controller, address owner) external payable;
 
-    /// @notice Claims all of `controller`'s claimable assets to `receiver`.
+    /// @notice Claims all of `controller`'s claimable assets to `receiver`. Reverts `InvalidSender` on a vault with no
+    ///         request policy, where the 3-argument `withdraw` would sell the controller's shares instead.
     function claimRedeem(IAsyncVault vault, address receiver, address controller) external payable;
 
     //----------------------------------------------------------------------------------------------
@@ -88,7 +90,8 @@ interface IVaultRouter is IMulticall {
     function getVault(PoolId poolId, ShareClassId scId, address asset) external view returns (address);
 
     /// @notice Returns whether the controller has made the router its operator on `vault` (`vault.setOperator`),
-    ///         which lets anyone claim the controller's settled requests to the controller through the router.
+    ///         which lets anyone claim the controller's settled requests to the controller through the router, on a
+    ///         vault with a request policy.
     function isEnabled(IAsyncVault vault, address controller) external view returns (bool);
 
     /// @notice Spoke-side entry point for this chain's pool and share class operations

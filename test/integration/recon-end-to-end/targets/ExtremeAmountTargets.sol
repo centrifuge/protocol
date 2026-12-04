@@ -46,12 +46,13 @@ abstract contract ExtremeAmountTargets is StandardsTargets {
     /// @dev Two amounts from the whole range, drawn from the classes that edge cases hide in (one unit, powers of
     ///      ten and their neighbours, the `int128` and `uint128` limits, the asset or share amount that converts to
     ///      exactly `uint128.max`, `uint256.max`), checked as an actor with nothing pending on both sides, while
-    ///      the instant lane is open for it.
+    ///      the instant lane is open for it. A bit of the actor seed past the actor's own picks the rebate vault over
+    ///      the route-backed one.
     function vault_extremeAmounts(uint256 actorSeed, bool basinVault, uint256 seedLow, uint256 seedHigh)
         public
         updateGhosts(OpType.USER)
     {
-        IAsyncVault vault = vaults[basinVault ? 3 : 2];
+        IAsyncVault vault = basinVault ? vaults[3] : actorSeed / actors.length % 2 == 0 ? vaults[2] : rebateVault;
         address actor = _actor(actorSeed);
         if (frozen[actor] || !_healthy(vault, actor) || !_instantPriced(vault)) return;
         if (_inAsync(vault, actor, true) || _inAsync(vault, actor, false)) return;
@@ -68,9 +69,10 @@ abstract contract ExtremeAmountTargets is StandardsTargets {
         _ok("vault_extremeAmounts");
     }
 
-    /// @dev The previews and conversions of both instant vaults at a fixed ladder of amounts, asked as an account
-    ///      with nothing to claim: each is defined (see the contract), follows the preview rules, and the ladder,
-    ///      which only rises, never pays or costs less as it climbs.
+    /// @dev The previews and conversions of both route-backed instant vaults at a fixed ladder of amounts, asked as an
+    ///      account with nothing to claim: each is defined (see the contract), follows the preview rules, and the
+    ///      ladder, which only rises, never pays or costs less as it climbs. The ladder costs about 4.4M a vault late in
+    ///      a run, so the rebate vault is left to `vault_extremeAmounts` to keep this call under the fuzzers' limit.
     function property_extremeAmountsAreDefined() public {
         if (!_oracleValid()) return;
         uint256[16] memory ladder = _ladder();
@@ -119,16 +121,23 @@ abstract contract ExtremeAmountTargets is StandardsTargets {
         _definedOutcome(shares_.second, true, "previewRedeem", x, false);
         _definedOutcome(shares_.convert, false, "convertToAssets", x, false);
 
-        _checkAgainstConversion(assets_, shares_, depositBps, redeemBps);
+        bool rebates = address(vault.instantPolicy()) == address(rebatingPolicy);
+        _checkAgainstConversion(assets_, shares_, depositBps, redeemBps, rebates);
         _checkRoundTrips(vault, caller, x, assets_, shares_);
     }
 
     /// @dev A preview is the conversion less the fee, rounded against the caller: `previewDeposit` and
     ///      `previewRedeem` are below the conversion, `previewMint` and `previewWithdraw` above it. At a fee of zero
-    ///      the two floors are the same number, and the two ceilings are that number or the next one.
-    function _checkAgainstConversion(Views memory assets_, Views memory shares_, uint16 depositBps, uint16 redeemBps)
-        internal
-    {
+    ///      the two floors are the same number, and the two ceilings are that number or the next one. A rebate is
+    ///      quoted as zero, so it reads as no fee, except that its policy still signs the fee and may refuse an amount
+    ///      past `int128` that the conversion answers: for it only the answers are compared.
+    function _checkAgainstConversion(
+        Views memory assets_,
+        Views memory shares_,
+        uint16 depositBps,
+        uint16 redeemBps,
+        bool rebates
+    ) internal {
         if (assets_.first.answered && assets_.convert.answered) {
             lte(assets_.first.value, assets_.convert.value, "previewDeposit gave more than convertToShares");
         }
@@ -152,11 +161,13 @@ abstract contract ExtremeAmountTargets is StandardsTargets {
 
         // Without a fee the preview is the conversion: the same floor, so the same answer or the same refusal
         if (depositBps == 0) {
-            t(
-                assets_.first.answered == assets_.convert.answered,
-                "at no deposit fee previewDeposit and convertToShares disagree on whether to answer"
-            );
-            if (assets_.first.answered) {
+            if (!rebates) {
+                t(
+                    assets_.first.answered == assets_.convert.answered,
+                    "at no deposit fee previewDeposit and convertToShares disagree on whether to answer"
+                );
+            }
+            if (assets_.first.answered && assets_.convert.answered) {
                 eq(
                     assets_.first.value,
                     assets_.convert.value,
@@ -168,11 +179,13 @@ abstract contract ExtremeAmountTargets is StandardsTargets {
             }
         }
         if (redeemBps == 0) {
-            t(
-                shares_.second.answered == shares_.convert.answered,
-                "at no redeem fee previewRedeem and convertToAssets disagree on whether to answer"
-            );
-            if (shares_.second.answered) {
+            if (!rebates) {
+                t(
+                    shares_.second.answered == shares_.convert.answered,
+                    "at no redeem fee previewRedeem and convertToAssets disagree on whether to answer"
+                );
+            }
+            if (shares_.second.answered && shares_.convert.answered) {
                 eq(shares_.second.value, shares_.convert.value, "at no redeem fee previewRedeem is not convertToAssets");
             }
             if (assets_.second.answered && assets_.convert.answered) {
@@ -276,9 +289,11 @@ abstract contract ExtremeAmountTargets is StandardsTargets {
     //----------------------------------------------------------------------------------------------
 
     /// @dev The instant lane can price for a quote: the oracle vouches for both prices and the vault's policy is the
-    ///      one whose fee the checks read.
+    ///      one whose fee the checks read, or the rebating one, which the checks read as no fee since previews quote a
+    ///      rebate as zero.
     function _instantPriced(IAsyncVault vault) internal view returns (bool) {
-        return _oracleValid() && address(vault.instantPolicy()) == address(reserveInstantPolicy);
+        address policy = address(vault.instantPolicy());
+        return _oracleValid() && (policy == address(reserveInstantPolicy) || policy == address(rebatingPolicy));
     }
 
     /// @dev One view as `caller`, with the revert's selector kept.

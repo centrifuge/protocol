@@ -184,6 +184,7 @@ contract FullDeployer is GatedDeployer {
     ShareTokenHook public fullRestrictionsHook;
     ShareTokenHook public freelyTransferableHook;
     ShareTokenHook public redemptionRestrictionsHook;
+    ShareTokenHook public depositOnlyHook;
 
     QueueManager public queueManager;
     AdapterFailover public adapterFailover;
@@ -665,6 +666,26 @@ contract FullDeployer is GatedDeployer {
             )
         );
 
+        depositOnlyHook = ShareTokenHook(
+            submit(
+                "depositOnlyHook",
+                V3_3,
+                abi.encodePacked(
+                    type(ShareTokenHook).creationCode,
+                    abi.encode(
+                        address(root),
+                        address(envoy),
+                        address(spokeRegistry),
+                        address(spoke),
+                        address(spokeHandler),
+                        batcher,
+                        address(escrowFactory),
+                        HookPolicies.depositOnly()
+                    )
+                )
+            )
+        );
+
         queueManager = QueueManager(
             submit("queueManager", V3_3, abi.encodePacked(type(QueueManager).creationCode, abi.encode(envoy, spoke)))
         );
@@ -816,9 +837,9 @@ contract FullDeployer is GatedDeployer {
     ///      whole launch on a chain without EIP-7907.
     ///
     ///      A vault is per position, deployed through `VaultFactory.deploy` ahead of the hub's `DeployAndLink`,
-    ///      never here. `BasinLiquidityRoute` is not deployed either: it is one route per Basin venue, and which venues a
-    ///      chain has is deployment data, not something this branch can name. Its only ward is the
-    ///      chain's Root, which whoever deploys it passes in, and it
+    ///      never here. `BasinLiquidityRoute` is not deployed either: it is one route per Basin venue and liquidity
+    ///      provider, and which venues and providers a chain has is deployment data, not something this branch can
+    ///      name. Its only ward is the chain's Root, which whoever deploys it passes in, and it
     ///      needs no other protocol wiring, only the pools that draw on it enabling it, so deploying it after the
     ///      launch, against a venue and the deployed `AccountingToken`, loses nothing.
     function _deployVaultSpoke(address batcher) internal {
@@ -1063,6 +1084,7 @@ contract FullDeployer is GatedDeployer {
             fullRestrictionsHook,
             freelyTransferableHook,
             redemptionRestrictionsHook,
+            depositOnlyHook,
             queueManager,
             onOffRampFactory,
             shareManager,

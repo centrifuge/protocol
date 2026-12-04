@@ -60,9 +60,8 @@ contract CappedShareTokenHook is ShareTokenHook {
     }
 
     function _transferWithinCap(address from, address to, uint256 incoming) internal view returns (bool) {
-        if (leg(from, to) != Kind.Transfer || from == crosschainSource || to == address(0) || isEscrow(to)) {
-            return true;
-        }
+        bool isTransfer = leg(msg.sender, from, to) == Kind.Transfer;
+        if (!isTransfer || from == crosschainSource || to == address(0) || isEscrow(to)) return true;
         if (root.endorsed(to) || isShareClassVault(msg.sender, to)) return true;
         return IERC20(msg.sender).balanceOf(to) + incoming <= entryCap;
     }

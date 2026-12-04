@@ -252,7 +252,8 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     }
 
     /// @inheritdoc IERC7575
-    /// @dev Instant when the caller has nothing claimable or pending, a claim otherwise.
+    /// @dev Instant when the vault has an instant policy and the caller nothing claimable or pending on the deposit
+    ///      side, a claim otherwise.
     function deposit(uint256 assets, address receiver) external nonReentrant returns (uint256) {
         uint128 amount = assets.toUint128();
         _foldHorizon(msg.sender);
@@ -274,7 +275,8 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     }
 
     /// @inheritdoc IERC7575
-    /// @dev Instant when the caller has nothing claimable or pending, a claim otherwise.
+    /// @dev Instant when the vault has an instant policy and the caller nothing claimable or pending on the deposit
+    ///      side, a claim otherwise.
     function mint(uint256 shares, address receiver) external nonReentrant returns (uint256) {
         uint128 amount = shares.toUint128();
         _foldHorizon(msg.sender);
@@ -284,16 +286,16 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     }
 
     /// @inheritdoc IERC7575
-    /// @dev Instant when the caller is the owner, as ERC-4626 requires; for an operator, a claim only.
-    function withdraw(uint256 assets, address receiver, address controller)
-        public
-        nonReentrant
-        onlyController(controller)
-        returns (uint256)
-    {
+    /// @dev Routes like the 2-argument form when the caller is the owner, as ERC-4626 requires; for an operator, a
+    ///      claim only. A vault with no request policy is plain ERC-4626 and every call is instant, a caller other than
+    ///      the owner spending its share allowance and burning the owner's shares.
+    function withdraw(uint256 assets, address receiver, address controller) public nonReentrant returns (uint256) {
         uint128 amount = assets.toUint128();
+        if (address(requestPolicy) == address(0)) return _instantWithdraw(controller, amount, receiver);
+
+        _requireController(controller);
         _foldHorizon(controller);
-        if (_isInstant(controller, false)) return _instantWithdraw(amount, receiver);
+        if (_isInstant(controller, false)) return _instantWithdraw(controller, amount, receiver);
 
         return _claimWithdraw(amount, receiver, controller);
     }
@@ -304,16 +306,16 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     }
 
     /// @inheritdoc IERC7575
-    /// @dev Instant when the caller is the owner, as ERC-4626 requires; for an operator, a claim only.
-    function redeem(uint256 shares, address receiver, address controller)
-        public
-        nonReentrant
-        onlyController(controller)
-        returns (uint256)
-    {
+    /// @dev Routes like the 2-argument form when the caller is the owner, as ERC-4626 requires; for an operator, a
+    ///      claim only. A vault with no request policy is plain ERC-4626 and every call is instant, a caller other than
+    ///      the owner spending its share allowance and burning the owner's shares.
+    function redeem(uint256 shares, address receiver, address controller) public nonReentrant returns (uint256) {
         uint128 amount = shares.toUint128();
+        if (address(requestPolicy) == address(0)) return _instantRedeem(controller, amount, receiver);
+
+        _requireController(controller);
         _foldHorizon(controller);
-        if (_isInstant(controller, false)) return _instantRedeem(amount, receiver);
+        if (_isInstant(controller, false)) return _instantRedeem(controller, amount, receiver);
 
         return _claimRedeem(amount, receiver, controller);
     }
@@ -357,7 +359,7 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     /// @inheritdoc IVaultRedeemCallbacks
     function revokeShares(uint96, uint128 assetAmount, uint128 shareAmount) external onlyRequestManager {
         _reservePayout(assetAmount);
-        _revoke(escrow, shareAmount);
+        _revoke(escrow, escrow, shareAmount);
     }
 
     /// @inheritdoc IVaultRedeemCallbacks
@@ -381,21 +383,27 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     //----------------------------------------------------------------------------------------------
 
     /// @inheritdoc IERC7540Deposit
+    /// @dev Includes filled assets whose slice has no share yet: a later fill credits them, and a spent bucket's
+    ///      floor-rounding dust is not pending.
     function pendingDepositRequest(uint256 requestId, address controller) external view returns (uint256) {
         return _pendingRequest(requestId, controller, true);
     }
 
     /// @inheritdoc IERC7540Redeem
+    /// @dev Includes filled shares whose slice has no asset yet: a later fill credits them, and a spent bucket's
+    ///      floor-rounding dust is not pending.
     function pendingRedeemRequest(uint256 requestId, address controller) external view returns (uint256) {
         return _pendingRequest(requestId, controller, false);
     }
 
     /// @inheritdoc IERC7540Deposit
+    /// @dev Assets the ledger holds with no filled shares read as none, since no claim can take them alone.
     function claimableDepositRequest(uint256, address controller) external view returns (uint256 assets) {
         (assets,) = _claimableDeposit(controller);
     }
 
     /// @inheritdoc IERC7540Redeem
+    /// @dev Shares the ledger holds with no filled assets read as none, since no claim can take them alone.
     function claimableRedeemRequest(uint256, address controller) external view returns (uint256 shares) {
         (, shares) = _claimableRedeem(controller);
     }
@@ -404,7 +412,7 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     function maxDeposit(address controller) external view returns (uint256) {
         (bool isAsync, uint128 filled,, uint128 assets) = _depositLedger(controller);
         if (isAsync) return filled != 0 && _canFillDeposit(controller, filled, assets) ? assets : 0;
-        if (!_isLinked()) return 0;
+        if (!_isLinked() || address(instantPolicy) == address(0)) return 0;
 
         (D18 ppa, D18 pps, bool valid) = _prices();
         (uint128 capacity,) = _maxInstantDeposit(controller, ppa, pps, valid);
@@ -415,11 +423,18 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     function maxMint(address controller) external view returns (uint256) {
         (bool isAsync, uint128 filled, uint128 refund, uint128 assets) = _depositLedger(controller);
         if (isAsync) return _maxClaimMint(controller, filled, refund, assets);
-        if (!_isLinked()) return 0;
+        if (!_isLinked() || address(instantPolicy) == address(0)) return 0;
 
         (D18 ppa, D18 pps, bool valid) = _prices();
         (, uint128 shares_) = _maxInstantDeposit(controller, ppa, pps, valid);
-        return shares_;
+        if (shares_ == 0) return 0;
+
+        // The mint presents what its own exact-out fee grosses the shares' backing up to, which can be less than the
+        // exact-in deposit the hook was asked about, so a hook with a minimum is asked again at that amount.
+        uint128 paid = _grossOf(InstantSide.Deposit, controller, _toAssets(shares_, ppa, pps, MathLib.Rounding.Up));
+        VaultAction memory entry =
+            VaultAction(VaultActionKind.InstantDeposit, controller, controller, controller, paid, shares_);
+        return _isAllowed(entry) ? shares_ : 0;
     }
 
     /// @inheritdoc IERC7575
@@ -430,15 +445,17 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     /// @inheritdoc IERC7575
     function maxRedeem(address controller) external view returns (uint256) {
         (bool isAsync, uint128 filled,, uint128 shares) = _redeemLedger(controller);
-        if (isAsync) return filled != 0 && _canFillRedeem(controller, filled, shares) ? shares : 0;
-        if (!_isLinked()) return 0;
+        if (isAsync) {
+            return filled != 0 && _reservedBeyondTotal() == 0 && _canFillRedeem(controller, filled, shares) ? shares : 0;
+        }
+        if (!_isLinked() || address(instantPolicy) == address(0)) return 0;
 
         (D18 ppa, D18 pps, bool valid) = _prices();
-        uint128 gross = _maxInstantRedeem(controller, true, ppa, pps, valid, MathLib.Rounding.Down);
-        if (gross == 0) return 0;
+        // The share bound the hook was asked about, not a round trip through assets, which can lose share dust.
+        (, uint128 shares_) = _maxInstantRedeem(controller, true, ppa, pps, valid, MathLib.Rounding.Down);
+        if (shares_ == 0) return 0;
 
         // A capacity whose shares convert back to no assets is not one: the redeem reverts, so the view reports none.
-        uint128 shares_ = _toShares(gross, ppa, pps, MathLib.Rounding.Down);
         uint128 value = _toAssets(shares_, ppa, pps, MathLib.Rounding.Down);
         return
             value == 0 || _quotedSpread(InstantSide.Redeem, controller, value, FeeBasis.ExactIn) >= value ? 0 : shares_;
@@ -450,11 +467,13 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     }
 
     /// @inheritdoc IERC7575
-    /// @dev What the 2-argument call would do for the caller: the instant quote, or, for a caller with a claim, the
-    ///      claim's pro-rata. The views of a caller in async mode need no price, so they hold while the oracle is
-    ///      paused. `convertTo*` do not depend on the caller.
+    /// @dev With no instant policy the vault is fully async, and all four previews revert for every caller, as
+    ///      ERC-7540 requires. Otherwise they quote what the 2-argument call would do for the caller: the instant
+    ///      quote, or, for a caller with a claim, the claim's pro-rata. The views of a caller in async mode need no
+    ///      price, so they hold while the oracle is paused. `convertTo*` do not depend on the caller.
     function previewDeposit(uint256 assets) external view returns (uint256) {
         uint128 assets_ = assets.toUint128();
+        require(address(instantPolicy) != address(0), ExceedsDepositLimits());
         (bool isAsync, uint128 filled,, uint128 claimable) = _depositLedger(msg.sender);
         if (isAsync) {
             require(claimable != 0, ExceedsDepositLimits());
@@ -469,6 +488,7 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     /// @inheritdoc IERC7575
     function previewMint(uint256 shares) external view returns (uint256) {
         uint128 shares_ = shares.toUint128();
+        require(address(instantPolicy) != address(0), ExceedsDepositLimits());
         (bool isAsync, uint128 filled, uint128 refund, uint128 claimable) = _depositLedger(msg.sender);
         if (isAsync) {
             // Refunded shares carry no assets, so only the filled part is priced.
@@ -484,8 +504,10 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     }
 
     /// @inheritdoc IERC7575
+    /// @dev Quotes the fee for the caller, while an allowance exit is charged the owner's.
     function previewWithdraw(uint256 assets) external view returns (uint256) {
         uint128 assets_ = assets.toUint128();
+        require(address(instantPolicy) != address(0), ExceedsRedeemLimits());
         (bool isAsync, uint128 filled, uint128 refund, uint128 claimableShares) = _redeemLedger(msg.sender);
         if (isAsync) {
             // Refunded assets carry no shares, so only the filled part is priced.
@@ -502,8 +524,10 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     }
 
     /// @inheritdoc IERC7575
+    /// @dev Quotes the fee for the caller, while an allowance exit is charged the owner's.
     function previewRedeem(uint256 shares) external view returns (uint256) {
         uint128 shares_ = shares.toUint128();
+        require(address(instantPolicy) != address(0), ExceedsRedeemLimits());
         (bool isAsync, uint128 filled,, uint128 claimableShares) = _redeemLedger(msg.sender);
         if (isAsync) {
             require(claimableShares != 0, ExceedsRedeemLimits());
@@ -720,7 +744,7 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         require(b.total != 0 && b.isDeposit == isDeposit, InvalidRequestId());
         _requireCredit(oldController, newController);
 
-        // Fold the sender out so only their unsettled remainder moves, then gate it through the hook.
+        // Fold the sender out so only what is still pending moves, then gate it through the hook.
         _foldPosition(localId, oldController);
         uint128 amount = _buckets.pendingNow(localId, oldController);
         (uint128 assets_, uint128 shares_) =
@@ -769,10 +793,12 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         return _horizon.pendingReported(_buckets, localId, controller);
     }
 
-    /// @dev Instant only for the caller's own position, with nothing claimable and nothing pending on that side. The
-    ///      instant path takes the caller's assets or burns the caller's shares, so an operator never reaches it.
+    /// @dev Instant only for the caller's own position, with nothing claimable and nothing pending on that side, and
+    ///      only with an instant policy: a fully-async vault routes every call to the claim, which refuses it with the
+    ///      vault's own error. An operator never reaches the instant path through here: it consents to managing the
+    ///      owner's requests and claims, not to selling its shares instantly.
     function _isInstant(address controller, bool isDeposit) internal view returns (bool) {
-        if (controller != msg.sender) return false;
+        if (controller != msg.sender || address(instantPolicy) == address(0)) return false;
 
         InvestmentState storage state = _investments[controller];
         uint128 claimable = isDeposit
@@ -849,16 +875,17 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         spoke.withdrawReserved(poolId, scId, asset, 0, receiver, assets, address(this), REASON_REDEEM);
     }
 
-    /// @dev The views' reading of the deposit claim, with the horizon's unfolded slices included.
+    /// @dev The views' reading of the deposit claim, with the horizon's unfolded slices included. Assets held with no
+    ///      filled shares read as none: no claim can take them until the ledger holds filled shares again.
     function _claimableDeposit(address controller) internal view returns (uint128 assets, uint128 shares) {
         (, uint128 filled, uint128 refund, uint128 assets_) = _depositLedger(controller);
-        return (assets_, MathLib.saturatingAdd(filled, refund));
+        return (filled == 0 ? 0 : assets_, MathLib.saturatingAdd(filled, refund));
     }
 
     /// @dev Redeem-side twin of `_claimableDeposit`; the exact unit is assets here.
     function _claimableRedeem(address controller) internal view returns (uint128 assets, uint128 shares) {
         (, uint128 filled, uint128 refund, uint128 shares_) = _redeemLedger(controller);
-        return (MathLib.saturatingAdd(filled, refund), shares_);
+        return (MathLib.saturatingAdd(filled, refund), filled == 0 ? 0 : shares_);
     }
 
     /// @dev The deposit ledger with what folding the horizon would add, split the way a claim takes it: the filled
@@ -892,11 +919,13 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     }
 
     /// @dev A claim takes the refund first, so a refused fill leaves the refund claimable and a refused refund nothing.
+    ///      Nothing is claimable while the escrow's reservations exceed its holding, which `Escrow.withdraw` refuses.
     function _maxClaimWithdraw(address controller, uint128 filled, uint128 refund, uint128 shares)
         internal
         view
         returns (uint128)
     {
+        if ((filled == 0 && refund == 0) || _reservedBeyondTotal() != 0) return 0;
         if (!_canRefund(VaultActionKind.DepositRefundClaim, controller, refund)) return 0;
         return _canFillRedeem(controller, filled, shares) ? MathLib.saturatingAdd(filled, refund) : refund;
     }
@@ -953,7 +982,7 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         require(net <= gross, NetExceedsGross());
         if (isDeposit && gross > 0) _releaseDeposit(localId, gross);
         if (isDeposit && net > 0) _reservePayout(net);
-        if (!isDeposit && gross > net) _revoke(escrow, gross - net);
+        if (!isDeposit && gross > net) _revoke(escrow, escrow, gross - net);
 
         _settle(localId, isDeposit, Settlement(0, 0, gross, net));
     }
@@ -1010,17 +1039,18 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         require(assets != 0, ZeroAmount());
         require(assets <= _instantDepositCapacity(receiver, ppa, pps, true), ExceedsDepositLimits());
 
-        InstantFee memory fee = _instantFee(InstantSide.Deposit, receiver, assets, FeeBasis.ExactIn);
+        InstantFee memory fee = _instantFee(InstantSide.Deposit, msg.sender, receiver, assets, FeeBasis.ExactIn);
         require(fee.charge < assets, ExceedsDepositLimits());
 
         // A rebate grows what the escrow receives, so the shares stay fully asset-backed.
         uint128 escrowIn = (uint256(assets) - fee.charge + fee.rebate).toUint128();
         require(fee.retained < escrowIn, ExceedsDepositLimits());
 
-        // The retained leg reaches the escrow but backs no shares, so it accrues to existing holders.
+        // The retained leg backs no shares in the escrow, so it accrues to every holder, the new shares included.
         shares = _toShares(escrowIn - fee.retained, ppa, pps, MathLib.Rounding.Down);
         require(shares > 0, ZeroAmount());
 
+        instantPolicy.onInstantDeposit(address(this), msg.sender, receiver, assets, false);
         _executeInstantDeposit(assets, escrowIn, shares, fee, receiver, ppa, pps);
     }
 
@@ -1030,13 +1060,14 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         uint128 backing = _toAssets(shares, ppa, pps, MathLib.Rounding.Up);
         require(backing > 0, ZeroAmount());
 
-        InstantFee memory fee = _instantFee(InstantSide.Deposit, receiver, backing, FeeBasis.ExactOut);
+        InstantFee memory fee = _instantFee(InstantSide.Deposit, msg.sender, receiver, backing, FeeBasis.ExactOut);
 
         // The caller funds the shares' value plus the retained leg; only the former backs the shares.
         uint128 escrowIn = (uint256(backing) + fee.retained).toUint128();
         assets = (uint256(escrowIn) + fee.charge - fee.rebate).toUint128();
         require(assets <= _instantDepositCapacity(receiver, ppa, pps, true), ExceedsDepositLimits());
 
+        instantPolicy.onInstantDeposit(address(this), msg.sender, receiver, backing, true);
         _executeInstantDeposit(assets, escrowIn, shares, fee, receiver, ppa, pps);
     }
 
@@ -1156,15 +1187,16 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     // Internal: instant lane, redeem
     //----------------------------------------------------------------------------------------------
 
-    function _instantRedeem(uint128 shares, address receiver) internal returns (uint128 payout) {
+    /// @dev `owner` is the caller, or on a vault with no request policy an owner whose share allowance the caller holds.
+    function _instantRedeem(address owner, uint128 shares, address receiver) internal returns (uint128 payout) {
         _requireLinked();
         (D18 ppa, D18 pps) = _pricesChecked();
         uint128 gross = _toAssets(shares, ppa, pps, MathLib.Rounding.Down);
         require(gross > 0, ZeroAmount());
-        (uint128 capacity, uint128 escrowBalance) = _instantRedeemCapacity(msg.sender, ppa, pps, true);
+        (uint128 capacity, uint128 escrowBalance) = _instantRedeemCapacity(owner, gross, ppa, pps, true);
         require(gross <= capacity, ExceedsRedeemLimits());
 
-        InstantFee memory fee = _instantFee(InstantSide.Redeem, receiver, gross, FeeBasis.ExactIn);
+        InstantFee memory fee = _instantFee(InstantSide.Redeem, owner, receiver, gross, FeeBasis.ExactIn);
         require(fee.charge < gross, ExceedsRedeemLimits());
 
         // The shares burn at their full value but the retained leg never leaves the escrow, so the difference
@@ -1173,30 +1205,34 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         require(fee.retained < afterFee, ExceedsRedeemLimits());
         payout = afterFee - fee.retained;
 
-        _executeInstantRedeem(shares, payout, fee, receiver, escrowBalance, ppa, pps);
+        instantPolicy.onInstantRedeem(address(this), owner, receiver, gross, false);
+        _executeInstantRedeem(owner, shares, payout, fee, receiver, escrowBalance, ppa, pps);
     }
 
-    function _instantWithdraw(uint128 payout, address receiver) internal returns (uint128 shares) {
+    function _instantWithdraw(address owner, uint128 payout, address receiver) internal returns (uint128 shares) {
+        require(address(instantPolicy) != address(0), ExceedsRedeemLimits());
         _requireLinked();
-        // Price before the (mutating) policy hook.
         (D18 ppa, D18 pps) = _pricesChecked();
-        InstantFee memory fee = _instantFee(InstantSide.Redeem, receiver, payout, FeeBasis.ExactOut);
+        InstantFee memory fee = _instantFee(InstantSide.Redeem, owner, receiver, payout, FeeBasis.ExactOut);
 
         // With a rebate, part of the payout is source-funded, so fewer shares are burned. The retained leg burns
         // extra shares whose value stays in the escrow.
         uint128 gross = (uint256(payout) + fee.retained + fee.charge - fee.rebate).toUint128();
-        (uint128 capacity, uint128 escrowBalance) = _instantRedeemCapacity(msg.sender, ppa, pps, true);
+        (uint128 capacity, uint128 escrowBalance) = _instantRedeemCapacity(owner, gross, ppa, pps, true);
         require(gross <= capacity, ExceedsRedeemLimits());
 
         shares = _toShares(gross, ppa, pps, MathLib.Rounding.Up);
         require(shares > 0, ZeroAmount());
 
-        _executeInstantRedeem(shares, payout, fee, receiver, escrowBalance, ppa, pps);
+        instantPolicy.onInstantRedeem(address(this), owner, receiver, payout, true);
+        _executeInstantRedeem(owner, shares, payout, fee, receiver, escrowBalance, ppa, pps);
     }
 
-    /// @dev Draws any escrow shortfall from the route, burns, then pays. A rebate is paid by the fee source
-    ///      directly, outside pool accounting.
+    /// @dev Draws any escrow shortfall from the route, checks the exit, burns, then pays. The check follows the draw,
+    ///      which can run another pool's code, so the hook sees the position the burn takes from. A rebate is paid by
+    ///      the fee source directly, outside pool accounting.
     function _executeInstantRedeem(
+        address owner,
         uint128 shares,
         uint128 payout,
         InstantFee memory fee,
@@ -1205,20 +1241,25 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         D18 ppa,
         D18 pps
     ) internal {
-        _enforceAction(VaultAction(VaultActionKind.InstantRedeem, msg.sender, msg.sender, receiver, payout, shares));
         uint128 escrowOut = (uint256(payout) + fee.charge - fee.rebate).toUint128();
-        uint128 routed = escrowOut > escrowBalance ? escrowOut - escrowBalance + _reservedBeyondTotal() : 0;
-        if (routed != 0) _provideFromRoute(routed);
+        uint128 routed = escrowOut > escrowBalance ? escrowOut - escrowBalance : 0;
+        if (routed != 0) {
+            // A fee the capacity counted as retained may be paid out for this receiver; `provide` refuses a shortfall
+            // beyond what it holds. An over-reserved escrow never gets here: its capacity is zero.
+            require(address(liquidityRoute) != address(0), ExceedsRedeemLimits());
+            _provideFromRoute(routed);
+        }
 
-        _revoke(msg.sender, shares);
+        _enforceAction(VaultAction(VaultActionKind.InstantRedeem, owner, owner, receiver, payout, shares));
+        _revoke(msg.sender, owner, shares);
 
         spoke.withdraw(poolId, scId, asset, 0, receiver, payout - fee.rebate);
         if (fee.charge > 0) spoke.withdraw(poolId, scId, asset, 0, fee.recipient, fee.charge);
         if (fee.rebate > 0) SafeTransferLib.safeTransferFrom(asset, fee.recipient, receiver, fee.rebate);
 
-        emit IERC7575.Withdraw(msg.sender, receiver, msg.sender, payout, shares);
+        emit IERC7575.Withdraw(msg.sender, receiver, owner, payout, shares);
         emit InstantFees(
-            msg.sender,
+            owner,
             receiver,
             false,
             shares,
@@ -1231,7 +1272,8 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         );
     }
 
-    /// @dev In assets before the exit fee, with the shares rounded as the entrypoint that follows the view rounds them.
+    /// @dev In assets before the exit fee, with the shares rounded as the entrypoint that follows the view rounds them,
+    ///      and the shares the hook allows of that.
     function _maxInstantRedeem(
         address owner,
         bool cappedAtBalance,
@@ -1239,20 +1281,19 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         D18 pps,
         bool valid,
         MathLib.Rounding sharesRounding
-    ) internal view returns (uint128) {
-        (uint128 capacity,) = _instantRedeemCapacity(owner, ppa, pps, valid);
+    ) internal view returns (uint128 gross, uint128 shares) {
+        (uint128 capacity,) = _instantRedeemCapacity(owner, type(uint128).max, ppa, pps, valid);
 
         // One share below the uint128 bound `_instantRedeemCapacity` already holds it to, so the conversion still
         // fits when it rounds up.
-        uint128 gross =
-            VaultPricingLib.clampToShares(capacity, _assetDecimals, _shareDecimals, ppa, pps, type(uint128).max - 1);
-        if (gross == 0) return 0;
+        gross = VaultPricingLib.clampToShares(capacity, _assetDecimals, _shareDecimals, ppa, pps, type(uint128).max - 1);
+        if (gross == 0) return (0, 0);
 
         uint128 shares_ = _toShares(gross, ppa, pps, sharesRounding);
         uint128 capped =
             cappedAtBalance ? MathLib.min(shares_, IERC20Metadata(share).balanceOf(owner)).toUint128() : shares_;
-        uint128 bound = _instantRedeemAllowed(owner, capped, ppa, pps);
-        return bound < shares_ ? _toAssets(bound, ppa, pps, MathLib.Rounding.Down) : gross;
+        shares = _instantRedeemAllowed(owner, capped, ppa, pps);
+        if (shares < shares_) gross = _toAssets(shares, ppa, pps, MathLib.Rounding.Down);
     }
 
     /// @dev How many of `shares` the hook allows an instant redemption of: scaled down to its limits, and none where
@@ -1286,15 +1327,21 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         return _netOf(InstantSide.Redeem, owner, _toAssets(shares, ppa, pps, MathLib.Rounding.Down));
     }
 
-    /// @dev What a manager has reserved beyond the escrow's total, which it may do ahead of arrival. Assets that
-    ///      arrive meet that first, so a route's proceeds reach the unreserved balance only past it.
+    /// @dev What is reserved beyond the escrow's total: a manager reserving ahead of arrival, a redemption settled
+    ///      against a pending deposit's cash (a netted window, or a refused fill retried once a deposit lands), or
+    ///      sibling vaults on the position. Assets that arrive meet that first.
     function _reservedBeyondTotal() internal view returns (uint128) {
         (uint128 total, uint128 reserved) = IEscrow(escrow).holding(scId, asset, 0);
         return MathLib.saturatingSub(reserved, total);
     }
 
-    /// @dev The policy cap bounded by the escrow plus any route, and the escrow balance read.
-    function _instantRedeemCapacity(address owner, D18 ppa, D18 pps, bool valid)
+    /// @dev The policy cap bounded by the cash the escrow and any route can pay out, as a gross, and the escrow
+    ///      balance read. A retained fee never leaves the escrow, so the cash bounds the payout rather than the gross
+    ///      (`_grossPaying`). While the escrow is reserved beyond its total the route adds nothing, since what it drew
+    ///      in would meet that reservation first, and an exit of any size would then sell the pool's positions to cover
+    ///      it. What the escrow alone pays bounds the capacity from below, so where it covers `needed` that bound is
+    ///      returned and neither the route nor the fee is quoted.
+    function _instantRedeemCapacity(address owner, uint128 needed, D18 ppa, D18 pps, bool valid)
         internal
         view
         returns (uint128 capacity, uint128 escrowBalance)
@@ -1304,31 +1351,54 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
 
         escrowBalance = spoke.availableBalanceOf(poolId, scId, asset, 0);
         uint128 cap = instantPolicy.maxInstantRedeem(address(this), owner);
-        uint128 routable = cap > escrowBalance && address(liquidityRoute) != address(0)
-            ? MathLib.saturatingSub(liquidityRoute.available(address(this)), _reservedBeyondTotal())
-            : 0;
-        uint256 reachable = uint256(escrowBalance) + routable;
-        capacity = VaultPricingLib.clampToConvertible(
-            MathLib.min(cap, reachable).toUint128(), _assetDecimals, _shareDecimals, ppa, pps
-        );
+        uint128 inEscrow = MathLib.min(cap, escrowBalance).toUint128();
+        if (cap <= escrowBalance || needed <= inEscrow) {
+            return
+                (VaultPricingLib.clampToConvertible(inEscrow, _assetDecimals, _shareDecimals, ppa, pps), escrowBalance);
+        }
+
+        uint256 cash = escrowBalance;
+        if (address(liquidityRoute) != address(0) && _reservedBeyondTotal() == 0) {
+            cash += liquidityRoute.available(address(this));
+        }
+        // `cash` is below `cap`, so it fits.
+        uint128 reachable = cap > cash ? _grossPaying(owner, uint128(cash), cap, ppa, pps) : cap;
+        capacity = VaultPricingLib.clampToConvertible(reachable, _assetDecimals, _shareDecimals, ppa, pps);
+    }
+
+    /// @dev The gross, up to `cap`, whose exit leaves at most `cash`: the cash plus the fee retained on paying it all
+    ///      out, kept only where the exact-in quote a redeem of that gross uses retains enough, since a fee that is not
+    ///      linear (a minimum, tiers) may not; otherwise the cash alone. Cash the whole share supply is not worth
+    ///      admits every exit already, and is not quoted, since a fee on it could overflow the policy.
+    function _grossPaying(address owner, uint128 cash, uint128 cap, D18 ppa, D18 pps) internal view returns (uint128) {
+        uint256 supply = IERC20Metadata(share).totalSupply();
+        if (cash == 0 || VaultPricingLib.clampToShares(cash, _assetDecimals, _shareDecimals, ppa, pps, supply) < cash) {
+            return cash;
+        }
+
+        uint128 gross = MathLib.min(cap, uint256(cash) + _retainedOn(owner, cash, FeeBasis.ExactOut)).toUint128();
+        return MathLib.saturatingSub(gross, _retainedOn(owner, gross, FeeBasis.ExactIn)) <= cash ? gross : cash;
+    }
+
+    /// @dev The fee the policy retains in the escrow on `assets`, quoted for `owner` as both sender and receiver.
+    function _retainedOn(address owner, uint128 assets, FeeBasis basis) internal view returns (uint128) {
+        (int128 feeAssets, address recipient) = _quote(InstantSide.Redeem, owner, owner, assets, basis);
+        return recipient == address(0) && feeAssets > 0 ? uint128(feeAssets) : 0;
     }
 
     //----------------------------------------------------------------------------------------------
     // Internal: instant lane, fees and liquidity route
     //----------------------------------------------------------------------------------------------
 
-    /// @dev Quotes before the policy records the trade, so the fee is the answer the previews gave.
-    function _instantFee(InstantSide side, address receiver, uint128 amount, FeeBasis basis)
+    /// @dev `sender` is the account trading: the caller, or the owner an allowance spender redeems for. A view: each
+    ///      trade calls `onInstant*` itself after its capacity check, so a policy never sees its own record read back
+    ///      and the fee is what a preview by `sender` gave.
+    function _instantFee(InstantSide side, address sender, address receiver, uint128 amount, FeeBasis basis)
         internal
+        view
         returns (InstantFee memory fee)
     {
-        (int128 feeAssets, address recipient) = _quote(side, msg.sender, receiver, amount, basis);
-        bool exactOut = basis == FeeBasis.ExactOut;
-        if (side == InstantSide.Deposit) {
-            instantPolicy.onInstantDeposit(address(this), msg.sender, receiver, amount, exactOut);
-        } else {
-            instantPolicy.onInstantRedeem(address(this), msg.sender, receiver, amount, exactOut);
-        }
+        (int128 feeAssets, address recipient) = _quote(side, sender, receiver, amount, basis);
         require(feeAssets >= 0 || recipient != address(0), InvalidFeeRecipient());
 
         bool retained = recipient == address(0);
@@ -1346,13 +1416,10 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         liquidityRoute.forward(address(this), assets);
     }
 
-    /// @dev Draws `assets` from the route into the escrow and books them. Measured on this vault's balance, not
-    ///      the shared escrow a reentrant route could fill via a sibling, so a route cannot pass off another
-    ///      deposit as delivery. Booked before the route runs: a route may release the pool's holdings and then call
-    ///      code it does not control, and a permissionless sync from there would otherwise price the pool without the
-    ///      holding and without the cash. A route that fails to deliver reverts the booking with the draw.
+    /// @dev Draws `assets` from the route into the escrow. Measured on this vault's balance, not the shared escrow a
+    ///      reentrant route could fill via a sibling, so a route cannot pass off another deposit as delivery. The route
+    ///      books the cash, beside what it releases or owes for it, so the escrow pays out only a draw it booked.
     function _provideFromRoute(uint128 assets) internal {
-        spoke.noteDeposit(poolId, scId, asset, 0, assets);
         uint256 balance = IERC20Metadata(asset).balanceOf(address(this));
         liquidityRoute.provide(address(this), assets);
         uint256 received = IERC20Metadata(asset).balanceOf(address(this)) - balance;
@@ -1436,13 +1503,18 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
     function _maxWithdraw(address owner, bool cappedAtBalance) internal view returns (uint128) {
         (bool isAsync, uint128 filled, uint128 refund, uint128 shares) = _redeemLedger(owner);
         if (isAsync) return _maxClaimWithdraw(owner, filled, refund, shares);
-        if (!_isLinked()) return 0;
+        if (!_isLinked() || address(instantPolicy) == address(0)) return 0;
 
         (D18 ppa, D18 pps, bool valid) = _prices();
-        uint128 gross = _maxInstantRedeem(owner, cappedAtBalance, ppa, pps, valid, MathLib.Rounding.Up);
-        return gross == 0
-            ? 0
-            : MathLib.saturatingSub(gross, _quotedSpread(InstantSide.Redeem, owner, gross, FeeBasis.ExactIn));
+        (uint128 gross,) = _maxInstantRedeem(owner, cappedAtBalance, ppa, pps, valid, MathLib.Rounding.Up);
+        if (gross == 0) return 0;
+
+        // The withdrawal burns what its own exact-out fee grosses the payout up to, which can be fewer shares than
+        // the hook was asked about, so a hook with a minimum is asked again at that burn.
+        uint128 payout = MathLib.saturatingSub(gross, _quotedSpread(InstantSide.Redeem, owner, gross, FeeBasis.ExactIn));
+        uint128 burn = _toShares(_grossOf(InstantSide.Redeem, owner, payout), ppa, pps, MathLib.Rounding.Up);
+        VaultAction memory exit = VaultAction(VaultActionKind.InstantRedeem, owner, owner, owner, payout, burn);
+        return payout != 0 && _isAllowed(exit) ? payout : 0;
     }
 
     function _prices() internal view returns (D18 ppa, D18 pps, bool valid) {
@@ -1511,9 +1583,10 @@ contract Vault is Auth, Recoverable, ReentrancyProtection, IAsyncVault {
         require(instantPolicy.canCredit(address(this), owner, controller), NotSponsor());
     }
 
-    /// @dev Pulls `shares` from `from` and burns them; `spoke.revoke` spends the approval.
-    function _revoke(address from, uint128 shares) internal {
-        spoke.transferSharesFrom(poolId, scId, from, from, address(this), shares);
+    /// @dev Pulls `shares` from `from` and burns them, spending `sender`'s share allowance over `from` unless they are
+    ///      the same; `spoke.revoke` spends the vault's approval.
+    function _revoke(address sender, address from, uint128 shares) internal {
+        spoke.transferSharesFrom(poolId, scId, sender, from, address(this), shares);
         SafeTransferLib.safeApprove(share, address(spoke), shares);
         spoke.revoke(poolId, scId, shares);
     }

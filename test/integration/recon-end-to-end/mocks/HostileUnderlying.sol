@@ -16,6 +16,11 @@ contract HostileUnderlying {
         scId = scId_;
     }
 
+    /// @dev The instant lane the route asks for when it is configured, claimed whatever the contract does.
+    function instantPolicy() external pure returns (address) {
+        return address(1);
+    }
+
     function setMode(uint8 mode_) external {
         mode = mode_;
     }

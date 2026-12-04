@@ -90,9 +90,9 @@ contract BucketLibFuzzTest is Test {
     //----------------------------------------------------------------------------------------------
 
     /// @dev Whether the receiver folds before a stake is transferred to them or only after makes no
-    ///      difference to what they are credited, nor to what the sender is: the transfer merges the
-    ///      folded snapshots, so whatever was not folded on one side is folded on the other. Run over
-    ///      a three-way bucket settled partially before the transfer and again after it.
+    ///      difference to what they are credited, nor to what the sender is: the transfer merges the folded
+    ///      snapshots, so whatever was not folded on one side is folded on the other. Run over a three-way bucket
+    ///      settled partially before the transfer and again after it.
     function testFuzzTransferThenFoldEqualsFoldThenTransfer(
         uint256[3] memory amountSeeds,
         uint256 fill1Seed,
@@ -118,20 +118,17 @@ contract BucketLibFuzzTest is Test {
         BucketFuzzHarness late = _transferWorld(amounts, f, false);
 
         for (uint256 i; i < 2; i++) {
-            uint256[4] memory a = early.credited(_who(i));
-            uint256[4] memory b = late.credited(_who(i));
-            for (uint256 k; k < 4; k++) {
-                assertEq(a[k], b[k], "credit depends on when the receiver folded");
-            }
+            _assertSameCredit(early.credited(_who(i)), late.credited(_who(i)));
         }
 
         // And the merged stake is credited at least what the two stakes would have been apart.
+        uint256 unit = _ledgerUnit(isDeposit);
         uint256[4] memory merged = early.credited(_who(1));
         uint256[4] memory sender = early.credited(_who(0));
         Bucket memory bkt = early.bucket(LID);
-        uint256 nativeFilled = isDeposit ? bkt.fulfilledAssets : bkt.fulfilledShares;
-        uint256 apart = _slice(nativeFilled, amounts[0], total) + _slice(nativeFilled, amounts[1], total);
-        assertGe(merged[isDeposit ? 0 : 1] + sender[isDeposit ? 0 : 1], apart, "merging lost value");
+        uint256 filled = isDeposit ? bkt.fulfilledShares : bkt.fulfilledAssets;
+        uint256 apart = _slice(filled, amounts[0], total) + _slice(filled, amounts[1], total);
+        assertGe(merged[unit] + sender[unit], apart, "merging lost value");
     }
 
     struct Fills {
@@ -159,6 +156,19 @@ contract BucketLibFuzzTest is Test {
         h.fold(LID, _who(1));
     }
 
+    /// @dev The credit index of the ledger's unit, which every fold credits in full: shares on a deposit, assets on
+    ///      a redeem.
+    function _ledgerUnit(bool isDeposit) internal pure returns (uint256) {
+        return isDeposit ? 1 : 0;
+    }
+
+    /// @dev `eager` folded at least as often as `lazy`, and every unit and the cancellations match.
+    function _assertSameCredit(uint256[4] memory eager, uint256[4] memory lazy) internal pure {
+        for (uint256 k; k < 4; k++) {
+            assertEq(eager[k], lazy[k], "credit depends on the folding cadence");
+        }
+    }
+
     function _slice(uint256 amount, uint256 contributed, uint256 total) internal pure returns (uint256) {
         return MathLib.mulDiv(amount, contributed, total, MathLib.Rounding.Down);
     }
@@ -182,8 +192,9 @@ contract BucketLibFuzzTest is Test {
     /// @dev Up to sixteen contributors over the full uint128 range, settled across several rounds of
     ///      fills and fee-bearing cancellations (the last one settling the rest), with every
     ///      contributor folding at an arbitrary subset of the rounds. Each is credited exactly their
-    ///      floor slice of the final totals whatever their folding pattern, the sum never exceeds the
-    ///      bucket, and the shortfall is at most one unit per contributor.
+    ///      floor slice of the final totals whatever their folding pattern, the sum never exceeds the bucket, and
+    ///      the shortfall is at most one unit per contributor. The other unit is credited only to a slice with
+    ///      some of the ledger's, so a contributor with none is credited none of it.
     function testFuzzManyContributorConservation(
         uint256 seed,
         uint8 nSeed,
@@ -217,10 +228,14 @@ contract BucketLibFuzzTest is Test {
             assertTrue(h.fold(LID, _who(i)), "a spent bucket completes every contribution");
         }
 
-        _assertExactSlices(h, amounts, total);
+        _assertExactSlices(h, amounts, total, isDeposit);
     }
 
-    function _assertExactSlices(BucketFuzzHarness h, uint128[] memory amounts, uint256 total) internal view {
+    function _assertExactSlices(BucketFuzzHarness h, uint128[] memory amounts, uint256 total, bool isDeposit)
+        internal
+        view
+    {
+        uint256 other = 1 - _ledgerUnit(isDeposit);
         Bucket memory b = h.bucket(LID);
         assertEq(h.outstanding(LID), 0, "the last round settled the rest");
         uint256[4] memory bucketLevel =
@@ -229,12 +244,15 @@ contract BucketLibFuzzTest is Test {
         for (uint256 i; i < amounts.length; i++) {
             uint256[4] memory c = h.credited(_who(i));
             for (uint256 k; k < 4; k++) {
-                assertEq(c[k], _slice(bucketLevel[k], amounts[i], total), "credit is not the exact floor slice");
+                uint256 slice = _slice(bucketLevel[k], amounts[i], total);
+                if (k == other && c[1 - other] == 0) slice = 0;
+                assertEq(c[k], slice, "credit is not the exact floor slice");
                 sum[k] += c[k];
             }
         }
         for (uint256 k; k < 4; k++) {
             assertLe(sum[k], bucketLevel[k], "more credited than settled");
+            if (k == other) continue;
             assertGe(sum[k] + amounts.length, bucketLevel[k], "more than one unit of dust per contributor");
         }
     }
@@ -266,8 +284,9 @@ contract BucketLibFuzzTest is Test {
 
     /// @dev Eight fills on either side, applied in two different orders, with one world folding after
     ///      every fill and the other only once at the end: every contributor ends with exactly the same
-    ///      credit. The library keeps cumulative bucket totals and derives each slice from them, so
-    ///      neither the order of fills nor the folding cadence can move value between contributors.
+    ///      credit in both units and the cancellations. The library keeps cumulative bucket totals and derives
+    ///      each slice from them, so neither the order of fills nor the folding cadence can move value between
+    ///      contributors.
     function testFuzzEightFillsAreOrderAndCadenceIndependent(uint256 seed, bool isDeposit) public {
         uint128[3] memory amounts;
         uint256 total;
@@ -308,11 +327,7 @@ contract BucketLibFuzzTest is Test {
         for (uint256 i; i < 3; i++) {
             eager.fold(LID, _who(i));
             lazy.fold(LID, _who(i));
-            uint256[4] memory a = eager.credited(_who(i));
-            uint256[4] memory b = lazy.credited(_who(i));
-            for (uint256 k; k < 4; k++) {
-                assertEq(a[k], b[k], "credit depends on fill order or folding cadence");
-            }
+            _assertSameCredit(eager.credited(_who(i)), lazy.credited(_who(i)));
         }
     }
 }

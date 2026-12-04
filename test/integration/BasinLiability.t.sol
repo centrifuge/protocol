@@ -10,6 +10,7 @@ import {CastLib} from "../../src/misc/libraries/CastLib.sol";
 
 import {AssetId} from "../../src/core/types/AssetId.sol";
 import {ISnapshotHook} from "../../src/core/hub/interfaces/ISnapshotHook.sol";
+import {ISpokeRegistry} from "../../src/core/spoke/interfaces/ISpokeRegistry.sol";
 import {IHubRequestManager} from "../../src/core/hub/interfaces/IHubRequestManager.sol";
 import {ManagerKind, VaultUpdateKind} from "../../src/core/messaging/libraries/MessageLib.sol";
 
@@ -18,6 +19,7 @@ import {INAVManager} from "../../src/hooks/accounting/interfaces/INAVManager.sol
 import {SimplePriceManager} from "../../src/hooks/accounting/SimplePriceManager.sol";
 
 import {AccountingToken} from "../../src/managers/spoke/AccountingToken.sol";
+import {IOnOffRamp} from "../../src/managers/spoke/interfaces/IOnOffRamp.sol";
 
 import {IAsyncVault, VaultPlugins} from "../../src/vaults/interfaces/IAsyncVault.sol";
 import {BasinLiquidityRoute} from "../../src/vaults/liquidity/BasinLiquidityRoute.sol";
@@ -93,11 +95,15 @@ contract BasinLiabilityTest is EndToEndFlows {
         vm.stopPrank();
 
         basin = new ERC20Basin(s.usdc, LP);
-        route =
-            new BasinLiquidityRoute(basin, s.spoke, address(deployA.envoy()), accountingToken, address(deployA.root()));
+        route = new BasinLiquidityRoute(
+            basin, LP, s.spoke, address(deployA.envoy()), accountingToken, address(deployA.root())
+        );
+        basin.setLiquidityProvider(address(route), false, true);
 
-        // The liability token is a spoke asset like any other, registered permissionlessly
-        liabilityTokenId = accountingToken.toTokenId(POOL_A, address(s.usdc), true);
+        _deployBasinVault();
+
+        // The vault's liability token is a spoke asset like any other, registered permissionlessly
+        liabilityTokenId = route.liabilityId(address(vault));
         vm.startPrank(ANY);
         s.spoke.registerAsset{value: GAS}(h.centrifugeId, address(accountingToken), liabilityTokenId, ANY);
         vm.stopPrank();
@@ -110,7 +116,6 @@ contract BasinLiabilityTest is EndToEndFlows {
         h.hub.updateSharePrice(POOL_A, SC_1, d18(1, 1), uint64(block.timestamp));
         _notifyPrices();
 
-        _deployBasinVault();
         _managerCall(
             address(route), abi.encode(IBasinLiquidityRoute.ConfigKind.Limit, address(vault), abi.encode(LINE))
         );
@@ -155,9 +160,12 @@ contract BasinLiabilityTest is EndToEndFlows {
         plugins.liquidityRoute = ILiquidityRoute(address(route));
         bytes memory payload = abi.encode(plugins, uint64(0), uint256(0));
 
-        // Deployed locally first; the hub's message only registers and links it.
+        // Deployed locally first; the hub's message only registers and links it, and until then the route has no
+        // liability id for it.
         vault = IAsyncVault(payable(s.vaultFactory.deploy(POOL_A, SC_1, address(s.usdc), 0, payload)));
         share = IShareToken(address(s.spokeRegistry.shareToken(POOL_A, SC_1)));
+        vm.expectRevert(ISpokeRegistry.UnknownVault.selector);
+        route.liabilityId(address(vault));
 
         vm.startPrank(FM);
         h.hub.updateVault{value: GAS}(
@@ -324,6 +332,79 @@ contract BasinLiabilityTest is EndToEndFlows {
         vm.prank(INVESTOR_A);
         vault.withdraw(EXIT, INVESTOR_A);
         assertEq(accountingToken.balanceOf(vault.escrow(), liabilityTokenId), EXIT, "only the open draw is booked");
+    }
+
+    /// @dev An `OnOffRamp` books its in-flight liability under the pool's shared id for the asset. A manager
+    ///      moves the route's booking out of the escrow and repays: the repayment burns only the route's own
+    ///      id, so the onramp's liability survives and the last holder redeems at the true price.
+    function testRepayLeavesAnOnrampLiabilityBooked() public {
+        _setUpPool();
+        _investAndDeploy();
+
+        uint128 onramped = 20e6;
+        uint128 drawn = 70e6;
+
+        // The onramp's liability token is a spoke asset and a liability holding of the share class
+        uint256 sharedTokenId = accountingToken.toTokenId(POOL_A, address(s.usdc), true);
+        vm.startPrank(ANY);
+        s.spoke.registerAsset{value: GAS}(h.centrifugeId, address(accountingToken), sharedTokenId, ANY);
+        vm.stopPrank();
+        AssetId sharedId = s.spokeRegistry.assetToId(address(accountingToken), sharedTokenId);
+        _navCall(abi.encode(uint8(INAVManager.ManagerCall.InitializeLiability), SC_1, sharedId));
+
+        IOnOffRamp onOffRamp = deployA.onOffRampFactory().newManager(POOL_A, SC_1);
+        vm.prank(FM);
+        h.hub.updateManager{value: GAS}(
+            POOL_A, s.centrifugeId, ManagerKind.Spoke, address(onOffRamp).toBytes32(), true, REFUND
+        );
+        _managerCall(address(accountingToken), abi.encode(address(onOffRamp).toBytes32(), true));
+        _managerCall(address(onOffRamp), abi.encode(uint8(IOnOffRamp.TrustedCall.Onramp), s.usdcId.raw(), true));
+        vm.prank(ERC20_DEPLOYER);
+        s.usdc.mint(ANY, onramped);
+        vm.startPrank(ANY);
+        s.usdc.transfer(address(onOffRamp), onramped);
+        onOffRamp.deposit(address(s.usdc), 0, onramped, ANY);
+        vm.stopPrank();
+
+        // A 90 exit takes the onramped 20 from the escrow and draws 70 from the basin
+        _managerCall(
+            address(route),
+            abi.encode(IBasinLiquidityRoute.ConfigKind.Limit, address(vault), abi.encode(uint128(100e6)))
+        );
+        vm.prank(LP);
+        route.setCredit(address(vault), 100e6);
+        vm.prank(ERC20_DEPLOYER);
+        s.usdc.mint(address(basin), 50e6);
+        basin.advertise(100e6);
+        vm.prank(INVESTOR_A);
+        vault.withdraw(90e6, INVESTOR_A);
+        assertEq(route.receivable(address(vault)), drawn, "the pool owes the draw");
+
+        // A manager moves the route's booking out and repays with 70 of T-bill proceeds
+        vm.startPrank(BSM);
+        s.spoke.withdraw(POOL_A, SC_1, address(accountingToken), liabilityTokenId, BSM, drawn);
+        s.spoke.withdraw(POOL_A, SC_1, address(tbill), 0, BSM, drawn);
+        vm.stopPrank();
+        vm.prank(ERC20_DEPLOYER);
+        s.usdc.mint(BSM, drawn);
+        vm.startPrank(BSM);
+        s.usdc.approve(address(route), drawn);
+        route.repay(address(vault), drawn);
+        vm.stopPrank();
+
+        assertEq(accountingToken.balanceOf(vault.escrow(), sharedTokenId), onramped, "the onramp's liability survives");
+
+        skip(1 hours);
+        _submit(s.usdcId);
+        _submit(tbillId);
+        _submit(liabilityId);
+        _submit(sharedId);
+        _submitShares();
+        _notifyPrices();
+        assertEq(_nav(), 10e18, "30 of T-bills less the 20 owed to the onramp");
+
+        vm.prank(INVESTOR_A);
+        assertEq(vault.redeem(10e18, INVESTOR_A), 10e6, "the last 10 shares redeem at par");
     }
 
     /// @dev A pool that has not let the route book the debt gets no Basin capacity, rather than a draw

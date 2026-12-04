@@ -91,9 +91,10 @@ abstract contract MultiRequestTargets is ConservationTargets {
         Multi memory m;
         actorSeed %= 2 ** 128;
         m.seed = fillSeed;
-        m.count = 3 + requests % 2;
-        m.c.isDeposit = isDeposit;
         // `_multiVault` picks the second or third choice: the two per-period vaults
+        uint256 horizon = vaults[_multiVault(1 + vaultSeed % 2)].foldHorizon();
+        m.count = 3 + requests % 2 < horizon ? 3 + requests % 2 : horizon;
+        m.c.isDeposit = isDeposit;
         if (!_multiOpen(m, actorSeed, 1 + vaultSeed % 2, amountSeed)) return;
         if (!_multiSettle(m)) return;
         _multiCheckClaimable(m);
@@ -168,11 +169,11 @@ abstract contract MultiRequestTargets is ConservationTargets {
         return true;
     }
 
-    /// @dev One request, alone in its bucket and flushed. A per-period window is closed by moving to the next one, so
-    ///      the request opens a window nobody else is in.
+    /// @dev One request, alone in its bucket and flushed. A per-period request made a whole window after every earlier
+    ///      one lands in a window nobody else is in, under a notice and an offset too.
     function _multiRequest(Multi memory m, uint256 i, uint256 amountSeed) internal returns (bool) {
         ConservedCycle memory c = m.c;
-        if (c.v != 0) vm.warp((block.timestamp / PERIOD + 1) * PERIOD);
+        if (c.v != 0) vm.warp(block.timestamp + PERIOD);
         if (frozen[c.actor] || !_healthy(c.vault, c.actor)) return false;
         uint256 balance = c.isDeposit ? usdc.balanceOf(c.actor) : shareA.balanceOf(c.actor);
         uint128 dust = _dust(c.isDeposit);
@@ -338,7 +339,9 @@ abstract contract MultiRequestTargets is ConservationTargets {
             );
         }
         if (vault.claimableRedeemRequest(0, actor) != 0) {
-            eq(vault.maxRedeem(actor), vault.claimableRedeemRequest(0, actor), "maxRedeem != claimableRedeemRequest");
+            // Nothing is paid out of an over-reserved escrow, so nothing is offered
+            uint256 expected = _overReserved() ? 0 : vault.claimableRedeemRequest(0, actor);
+            eq(vault.maxRedeem(actor), expected, "maxRedeem != claimableRedeemRequest");
         }
     }
 

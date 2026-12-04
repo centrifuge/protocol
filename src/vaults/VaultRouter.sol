@@ -245,9 +245,12 @@ contract VaultRouter is Multicall, Recoverable, IVaultRouter {
         }
     }
 
-    /// @notice Ensures msg.sender is either the controller, or can permissionlessly claim
+    /// @notice Ensures the vault has claims and msg.sender is either the controller, or can permissionlessly claim
     ///         on behalf of the controller.
+    /// @dev    Only a vault with a request policy has claims. Without one every 3-argument exit is instant and spends
+    ///         the router's share allowance over the controller, so a claim would sell the controller's shares.
     function _canClaim(IAsyncVault vault, address receiver, address controller) internal view {
+        require(address(vault.requestPolicy()) != address(0), InvalidSender());
         require(controller == msg.sender || (controller == receiver && isEnabled(vault, controller)), InvalidSender());
     }
 }

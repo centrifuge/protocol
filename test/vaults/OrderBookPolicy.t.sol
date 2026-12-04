@@ -104,6 +104,25 @@ contract OrderBookPolicyTest is Test {
         assertEq(m.authorizationDelay(poolId, manager, _cancelCall(1000e6, 980e6)), m.delay());
     }
 
+    /// @dev Nothing charges a cancellation fee rounded up, so its bound rounds down: a cancellation split into
+    ///      one-unit calls keeps nothing.
+    function testAOneUnitCancelKeepsNothing() public {
+        StdHubPolicy m = _policy(100, type(uint128).max, 0);
+        assertEq(m.authorizationDelay(poolId, manager, _cancelCall(1, 0)), m.delay());
+        assertEq(m.authorizationDelay(poolId, manager, _cancelCall(1, 1)), 0);
+    }
+
+    function testFuzzTheCancelFeeBoundIsTheFloorOfTheRate(uint128 amount, uint16 bps, uint128 fee) public {
+        amount = uint128(bound(amount, 1, type(uint96).max));
+        bps = uint16(bound(bps, 0, 10_000));
+        fee = uint128(bound(fee, 0, amount));
+        StdHubPolicy m = _policy(bps, type(uint128).max, 0);
+
+        bool inPolicy = m.authorizationDelay(poolId, manager, _cancelCall(amount, amount - fee)) == 0;
+
+        assertEq(inPolicy, uint256(fee) * 10_000 <= uint256(amount) * bps);
+    }
+
     /// @dev A payload too short for its action fails closed onto the timelock rather than reverting.
     function testShortPayloadsAreOutOfPolicy() public {
         StdHubPolicy m = _policy(type(uint128).max, type(uint128).max, type(uint128).max);

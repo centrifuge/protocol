@@ -37,10 +37,11 @@ library VaultPricingLib {
         return PricingLib.shareToAssetAmount(shares, shareDecimals, assetDecimals, pps, ppa, rounding);
     }
 
-    /// @notice The shares `assets` are worth, for a role check that has no exact figure: saturating at
-    ///         `type(uint128).max`, which is also the answer while a price is unset, so an unknown figure never reads
-    ///         as small to a hook that limits it. Reverts `MathLib.MulDiv_Overflow` instead when the value does not
-    ///         fit 256 bits: an amount near `type(uint128).max` at an extreme ratio between the two prices.
+    /// @notice The shares `assets` are worth, for a role check that has no exact figure: rounded up, so a positive
+    ///         amount never reads as zero, and saturating at `type(uint128).max`, which is also the answer while a
+    ///         price is unset, so an unknown figure never reads as small to a hook that limits it. Reverts
+    ///         `MathLib.MulDiv_Overflow` instead when the value does not fit 256 bits: an amount near
+    ///         `type(uint128).max` at an extreme ratio between the two prices.
     function sharesEstimate(uint128 assets, uint8 assetDecimals, uint8 shareDecimals, D18 ppa, D18 pps)
         internal
         pure
@@ -114,7 +115,7 @@ library VaultPricingLib {
             priceFrom.raw(),
             10 ** toDecimals * uint256(amount),
             10 ** fromDecimals * uint256(priceTo.raw()),
-            MathLib.Rounding.Down
+            MathLib.Rounding.Up
         );
         return value > type(uint128).max ? type(uint128).max : uint128(value);
     }

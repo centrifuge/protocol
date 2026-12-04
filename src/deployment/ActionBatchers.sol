@@ -95,6 +95,7 @@ struct NonCoreReport {
     ShareTokenHook fullRestrictionsHook;
     ShareTokenHook freelyTransferableHook;
     ShareTokenHook redemptionRestrictionsHook;
+    ShareTokenHook depositOnlyHook;
     QueueManager queueManager;
     OnOffRampFactory onOffRampFactory;
     ShareManager shareManager;
@@ -351,6 +352,7 @@ contract NonCoreActionBatcher {
         report.fullRestrictionsHook.rely(root);
         report.freelyTransferableHook.rely(root);
         report.redemptionRestrictionsHook.rely(root);
+        report.depositOnlyHook.rely(root);
 
         report.orderBook.rely(root);
 
@@ -363,6 +365,7 @@ contract NonCoreActionBatcher {
         report.fullRestrictionsHook.rely(address(report.core.shareTokenRegistrar));
         report.freelyTransferableHook.rely(address(report.core.shareTokenRegistrar));
         report.redemptionRestrictionsHook.rely(address(report.core.shareTokenRegistrar));
+        report.depositOnlyHook.rely(address(report.core.shareTokenRegistrar));
 
         // Rely hubHandler
         report.orderBook.rely(address(report.core.hubHandler));
@@ -400,6 +403,7 @@ contract NonCoreActionBatcher {
         report.fullRestrictionsHook.deny(address(this));
         report.freelyTransferableHook.deny(address(this));
         report.redemptionRestrictionsHook.deny(address(this));
+        report.depositOnlyHook.deny(address(this));
 
         report.bridgeCircuitBreaker.deny(address(this));
 

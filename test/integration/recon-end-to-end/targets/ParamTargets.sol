@@ -12,7 +12,7 @@ import {OpType} from "../BeforeAfter.sol";
 ///         route's draw on it priced at one point only.
 abstract contract ParamTargets is HubTargets {
     /// @dev Reprices pool C's share class and notifies it, so the route's `previewWithdraw` on pool C, the shares it
-    ///      releases and the residual it hands back are sized at a price other than par, or refused at zero.
+    ///      releases and burns are sized at a price other than par, or refused at zero.
     function poolC_updateSharePrice(uint256 price, uint8 mode) public updateGhosts(OpType.PRICE) {
         _pushPrices(poolC, scC, _price(price, mode, 5e17, 4e18, 1e27));
         _ok("poolC_updateSharePrice");

@@ -21,13 +21,15 @@ import "forge-std/Test.sol";
 import {Role} from "../../../src/token/interfaces/IRoleHook.sol";
 import {HookData} from "../../../src/token/interfaces/ITransferHook.sol";
 
-/// @dev A bespoke hook: the full-restrictions policy plus a per-investor class in bit 1 of the hook data, where a party may
-///      only give shares or a position to a party of the same class (a Reg D investor to another Reg D investor).
+/// @dev A bespoke hook: the full-restrictions policy plus a per-investor class in bit 11 of the hook data, where a
+///      party may only give shares or a position to a party of the same class (a Reg D investor to another Reg D
+///      investor).
 ///      Every relation between two parties, a transfer or a role check the vault asks, reaches the hook as the two
 ///      ends of a hand-over, so the rule is one function over them.
 contract RegDHook is ShareTokenHook {
-    uint8 internal constant CLASS_INDEX = 1;
-    uint128 internal constant CLASS_BIT = 2;
+    /// @dev A bit in the extension range of `ShareTokenHook`'s hook-data layout.
+    uint8 internal constant CLASS_INDEX = 11;
+    uint128 internal constant CLASS_BIT = uint128(1) << CLASS_INDEX;
 
     constructor(
         address root_,
@@ -56,13 +58,13 @@ contract RegDHook is ShareTokenHook {
     }
 
     /// @dev One rule for every hand-over: whoever gives, to whoever receives, must share a class.
-    function _canHandOver(address token, Role role, HookData memory data, address from, address to)
+    function _canHandOver(address token, Role role, HookData memory data, address from, address to, uint256 value)
         internal
         view
         override
         returns (bool)
     {
-        if (!super._canHandOver(token, role, data, from, to)) return false;
+        if (!super._canHandOver(token, role, data, from, to, value)) return false;
 
         // Mints, deliveries and the protocol's own movements have no investor on one side.
         if (from == address(0) || to == address(0) || isEscrow(from) || isEscrow(to)) return true;
@@ -75,7 +77,7 @@ contract RegDExtensionTest is Test {
 
     PoolId constant POOL = PoolId.wrap(1);
     ShareClassId constant SC = ShareClassId.wrap(bytes16("sc1"));
-    uint128 constant CLASS_BIT = 2;
+    uint128 constant CLASS_BIT = uint128(1) << 11;
 
     MockShareToken share = new MockShareToken();
     RegDHook hook;

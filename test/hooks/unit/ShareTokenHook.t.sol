@@ -86,6 +86,46 @@ contract TestableShareTokenHook is ShareTokenHook {
     {}
 }
 
+/// @dev Records each batch `onRoles` accepted, as a hook that spends on vault actions would.
+contract AfterRolesHook is TestableShareTokenHook {
+    uint256 public calls;
+    uint256 public lastChecks;
+
+    constructor(address root_, address spokeRegistry_, address escrowProvider_)
+        TestableShareTokenHook(root_, address(0), spokeRegistry_, address(1), address(2), msg.sender, escrowProvider_)
+    {}
+
+    function _afterRoles(address token, RoleCheck[] calldata checks) internal override {
+        super._afterRoles(token, checks);
+        calls++;
+        lastChecks = checks.length;
+    }
+}
+
+/// @dev A full-restrictions hook that counts one contract of its own as protocol code, as one with a custom vault would.
+contract ProtocolContractHook is ShareTokenHook {
+    address public immutable custom;
+
+    constructor(address root_, address spokeRegistry_, address escrowProvider_, address custom_)
+        ShareTokenHook(
+            root_,
+            address(0),
+            spokeRegistry_,
+            address(1),
+            address(2),
+            msg.sender,
+            escrowProvider_,
+            HookPolicies.fullRestrictions()
+        )
+    {
+        custom = custom_;
+    }
+
+    function _isProtocolContract(address addr) internal view override returns (bool) {
+        return super._isProtocolContract(addr) || addr == custom;
+    }
+}
+
 contract ShareTokenHookTestBase is Test {
     using UpdateRestrictionMessageLib for *;
     using BitmapLib for *;
@@ -216,32 +256,39 @@ contract ShareTokenHookTestConstructor is ShareTokenHookTestBase {
 contract ShareTokenHookTestTransferTypes is ShareTokenHookTestBase {
     function testLegClassifiesEveryMovement() public view {
         // A mint to a holder, an endorsed contract or the spoke is an issuance
-        assertEq(uint8(hook.leg(address(0), user1)), uint8(IShareTokenHook.Kind.Mint));
-        assertEq(uint8(hook.leg(address(0), endorsedUser)), uint8(IShareTokenHook.Kind.Mint));
-        // A mint into an escrow (a deposit fulfillment) or to the crosschain source is a plain transfer
-        assertEq(uint8(hook.leg(address(0), escrow)), uint8(IShareTokenHook.Kind.Transfer));
-        assertEq(uint8(hook.leg(address(0), crosschainSource)), uint8(IShareTokenHook.Kind.Transfer));
+        assertEq(uint8(hook.leg(address(mockShareToken), address(0), user1)), uint8(IShareTokenHook.Kind.Mint));
+        assertEq(uint8(hook.leg(address(mockShareToken), address(0), endorsedUser)), uint8(IShareTokenHook.Kind.Mint));
+        // A mint into an escrow (the issuance that fills a deposit) is a mint; one to the crosschain source is a
+        // transfer
+        assertEq(uint8(hook.leg(address(mockShareToken), address(0), escrow)), uint8(IShareTokenHook.Kind.Mint));
+        assertEq(
+            uint8(hook.leg(address(mockShareToken), address(0), crosschainSource)), uint8(IShareTokenHook.Kind.Transfer)
+        );
 
         // Shares leaving an escrow for anyone are a deposit claim
-        assertEq(uint8(hook.leg(escrow, user1)), uint8(IShareTokenHook.Kind.Release));
-        assertEq(uint8(hook.leg(escrow, endorsedUser)), uint8(IShareTokenHook.Kind.Release));
-        assertEq(uint8(hook.leg(escrow, address(0))), uint8(IShareTokenHook.Kind.Burn));
+        assertEq(uint8(hook.leg(address(mockShareToken), escrow, user1)), uint8(IShareTokenHook.Kind.Release));
+        assertEq(uint8(hook.leg(address(mockShareToken), escrow, endorsedUser)), uint8(IShareTokenHook.Kind.Release));
+        assertEq(uint8(hook.leg(address(mockShareToken), escrow, address(0))), uint8(IShareTokenHook.Kind.Burn));
 
         // The spoke's burn is the fulfillment of a redemption, any other burn is a holder's own
-        assertEq(uint8(hook.leg(spoke, address(0))), uint8(IShareTokenHook.Kind.Fulfill));
-        assertEq(uint8(hook.leg(user1, address(0))), uint8(IShareTokenHook.Kind.Burn));
+        assertEq(uint8(hook.leg(address(mockShareToken), spoke, address(0))), uint8(IShareTokenHook.Kind.Fulfill));
+        assertEq(uint8(hook.leg(address(mockShareToken), user1, address(0))), uint8(IShareTokenHook.Kind.Burn));
         assertEq(
-            uint8(hook.leg(crosschainSource, address(0))),
+            uint8(hook.leg(address(mockShareToken), crosschainSource, address(0))),
             uint8(IShareTokenHook.Kind.Transfer),
             "the source never burns"
         );
 
         // A holder to a holder, a chain id or an escrow, and a receipt from the crosschain source, are transfers
-        assertEq(uint8(hook.leg(user1, user2)), uint8(IShareTokenHook.Kind.Transfer));
-        assertEq(uint8(hook.leg(user1, endorsedUser)), uint8(IShareTokenHook.Kind.Transfer));
-        assertEq(uint8(hook.leg(user1, escrow)), uint8(IShareTokenHook.Kind.Transfer));
-        assertEq(uint8(hook.leg(user1, address(uint160(1)))), uint8(IShareTokenHook.Kind.Transfer));
-        assertEq(uint8(hook.leg(crosschainSource, user1)), uint8(IShareTokenHook.Kind.Transfer));
+        assertEq(uint8(hook.leg(address(mockShareToken), user1, user2)), uint8(IShareTokenHook.Kind.Transfer));
+        assertEq(uint8(hook.leg(address(mockShareToken), user1, endorsedUser)), uint8(IShareTokenHook.Kind.Transfer));
+        assertEq(uint8(hook.leg(address(mockShareToken), user1, escrow)), uint8(IShareTokenHook.Kind.Transfer));
+        assertEq(
+            uint8(hook.leg(address(mockShareToken), user1, address(uint160(1)))), uint8(IShareTokenHook.Kind.Transfer)
+        );
+        assertEq(
+            uint8(hook.leg(address(mockShareToken), crosschainSource, user1)), uint8(IShareTokenHook.Kind.Transfer)
+        );
     }
 
     function testFreezeSuccess() public {
@@ -350,8 +397,8 @@ contract ShareTokenHookTestMember is ShareTokenHookTestBase {
         assertEq(validUntil, FUTURE_TIMESTAMP);
     }
 
-    /// @dev Bits 1 to 63 of the hook data belong to a hook extension, so a membership update replaces only the
-    ///      valid-until bits and leaves the freeze bit and everything below it alone.
+    /// @dev Bits 1 to 7 of the hook data are reserved for the base and bits 8 to 63 belong to a hook extension, so a
+    ///      membership update replaces only the valid-until bits and leaves bits 0 to 63 alone.
     function testUpdateMemberKeepsTheBitsItDoesNotOwn() public {
         mockShareToken.setHookData(user1, bytes16(type(uint128).max));
 
@@ -537,6 +584,49 @@ contract ShareTokenHookTestERC20Hook is ShareTokenHookTestBase {
         // Should fail when source is frozen
         hookData = _createHookDataWithFreezeBit(true);
         assertFalse(hook.checkERC20Transfer(user1, user2, 100, hookData));
+    }
+}
+
+contract ShareTokenHookTestAfterRoles is ShareTokenHookTestBase {
+    function _checks(address to) internal pure returns (RoleCheck[] memory checks) {
+        checks = new RoleCheck[](2);
+        checks[0] = RoleCheck(Role.Entry, address(0), to, 0, 5, Effect.Grows);
+        checks[1] = RoleCheck(Role.Payout, address(0), to, 0, 5, Effect.Neutral);
+    }
+
+    /// @dev `onRoles` hands an accepted batch to `_afterRoles` once, whole; a refused one reverts before it.
+    function testOnRolesSpendsOnceOnAnAcceptedBatch() public {
+        AfterRolesHook spending = new AfterRolesHook(address(mockRoot), address(mockSpoke), address(mockEscrowProvider));
+
+        spending.onRoles(address(mockShareToken), _checks(user1));
+        assertEq(spending.calls(), 1, "called once per batch");
+        assertEq(spending.lastChecks(), 2, "with the whole batch");
+
+        mockShareToken.setHookData(user2, bytes16(uint128(1)));
+        vm.expectRevert(ITransferHook.TransferBlocked.selector);
+        spending.onRoles(address(mockShareToken), _checks(user2));
+        assertEq(spending.calls(), 1, "a refused batch spends nothing");
+    }
+}
+
+contract ShareTokenHookTestProtocolContract is ShareTokenHookTestBase {
+    /// @dev A contract an extension adds counts as an endorsed one: unfreezable, admitted to the roles that take or
+    ///      hold shares without membership, and refused the roles that leave the pool.
+    function testExtensionContractCountsAsEndorsed() public {
+        address custom = makeAddr("custom");
+        ProtocolContractHook ext =
+            new ProtocolContractHook(address(mockRoot), address(mockSpoke), address(mockEscrowProvider), custom);
+        address token = address(mockShareToken);
+
+        assertTrue(ext.checkRole(token, RoleCheck(Role.Entry, user1, custom, 0, 5, Effect.Grows)));
+        assertTrue(ext.checkRole(token, RoleCheck(Role.Transfer, user1, custom, 0, 5, Effect.Neutral)));
+        assertTrue(ext.checkERC20Transfer(user1, custom, 5, HookData(bytes16(0), bytes16(0))));
+        assertFalse(ext.checkRole(token, RoleCheck(Role.Exit, user1, custom, 0, 5, Effect.Shrinks)));
+        assertFalse(ext.checkRole(token, RoleCheck(Role.Payout, user1, custom, 5, 0, Effect.Neutral)));
+        assertFalse(ext.checkRole(token, RoleCheck(Role.Entry, user1, user2, 0, 5, Effect.Grows)));
+
+        vm.expectRevert(IFreezable.EndorsedUserCannotBeFrozen.selector);
+        ext.freeze(token, custom);
     }
 }
 
@@ -781,6 +871,17 @@ contract ShareTokenHookTestShareClassVault is ShareTokenHookTestBase {
         HookData memory hookData = HookData(mockShareToken.hookDataOf(from), bytes16(0));
         vm.prank(token);
         return hook.checkERC20Transfer(from, to, 1, hookData);
+    }
+
+    /// @dev The pull `spoke.revoke` makes from a vault is part of the fulfillment only for the token's own vault.
+    function testOwnVaultHandingSharesToTheSpokeIsAFulfillment() public view {
+        address token = address(mockShareToken);
+        assertEq(uint8(hook.leg(token, vaultA, spoke)), uint8(IShareTokenHook.Kind.Fulfill));
+        assertEq(uint8(hook.leg(address(tokenB), vaultB, spoke)), uint8(IShareTokenHook.Kind.Fulfill));
+        assertEq(uint8(hook.leg(token, vaultB, spoke)), uint8(IShareTokenHook.Kind.Transfer), "another pool's vault");
+        assertEq(uint8(hook.leg(token, unlinkedVaultA, spoke)), uint8(IShareTokenHook.Kind.Transfer), "unlinked");
+        assertEq(uint8(hook.leg(token, user1, spoke)), uint8(IShareTokenHook.Kind.Transfer), "a holder");
+        assertEq(uint8(hook.leg(token, vaultA, user1)), uint8(IShareTokenHook.Kind.Transfer), "to anyone else");
     }
 
     function testRecognizesOwnShareClassVault() public view {

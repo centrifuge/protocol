@@ -29,13 +29,23 @@ import {IShareToken} from "../../src/token/interfaces/IShareToken.sol";
 /// @dev Stands in for the Grove basin with a real token balance. What it advertises and what it can
 ///      pay are set separately, so a test can make a quote the venue then fails to honour.
 contract ERC20Basin is IGroveBasinLike {
+    bytes32 public constant LIQUIDITY_PROVIDER_ROLE = keccak256("LIQUIDITY_PROVIDER_ROLE");
+
     ERC20 public immutable asset;
-    address public immutable liquidityProvider;
     uint256 public advertised;
+    mapping(bytes32 => mapping(address => bool)) public hasRole;
+    mapping(address provider => mapping(address asset => bool)) public lpAssetAllowed;
 
     constructor(ERC20 asset_, address liquidityProvider_) {
         asset = asset_;
-        liquidityProvider = liquidityProvider_;
+        setLiquidityProvider(liquidityProvider_, true, true);
+    }
+
+    /// @dev The public basin's role model, for its one asset: any number of providers, and the asset allowed per
+    ///      address, which a route needs to withdraw and no role.
+    function setLiquidityProvider(address provider, bool isDepositor, bool allowed) public {
+        hasRole[LIQUIDITY_PROVIDER_ROLE][provider] = isDepositor;
+        lpAssetAllowed[provider][address(asset)] = allowed;
     }
 
     function advertise(uint256 amount) external {
@@ -47,10 +57,66 @@ contract ERC20Basin is IGroveBasinLike {
         return (assets, assets);
     }
 
-    function withdraw(address, address receiver, uint256 max) external returns (uint256 paid) {
+    function withdraw(address asset_, address receiver, uint256 max) external returns (uint256 paid) {
+        require(lpAssetAllowed[msg.sender][asset_], "withdraw not allowed");
         uint256 balance = asset.balanceOf(address(this));
         paid = balance < max ? balance : max;
         asset.transfer(receiver, paid);
+    }
+}
+
+/// @dev A per-owner window over the reserve policy's instant redeem lane, recorded in the hook. Only the vault records
+///      against itself, keyed by vault, so no caller fills another vault's window or another owner's.
+contract WindowedReservePolicy is IInstantPolicy {
+    IInstantPolicy public immutable inner;
+    uint128 public immutable cap;
+    mapping(address vault => mapping(address owner => uint128)) public redeemed;
+
+    constructor(IInstantPolicy inner_, uint128 cap_) {
+        inner = inner_;
+        cap = cap_;
+    }
+
+    function maxInstantDeposit(address vault, address receiver) external view returns (uint128) {
+        return inner.maxInstantDeposit(vault, receiver);
+    }
+
+    function maxInstantRedeem(address vault, address owner) external view returns (uint128) {
+        uint128 lane = inner.maxInstantRedeem(vault, owner);
+        uint128 left = cap - redeemed[vault][owner];
+        return lane < left ? lane : left;
+    }
+
+    function quoteInstantDeposit(address vault, address sender, address receiver, uint128 assets, bool exactOut)
+        external
+        view
+        returns (int128, address)
+    {
+        return inner.quoteInstantDeposit(vault, sender, receiver, assets, exactOut);
+    }
+
+    function quoteInstantRedeem(address vault, address sender, address receiver, uint128 assets, bool exactOut)
+        external
+        view
+        returns (int128, address)
+    {
+        return inner.quoteInstantRedeem(vault, sender, receiver, assets, exactOut);
+    }
+
+    function onInstantDeposit(address vault, address sender, address receiver, uint128 assets, bool exactOut) external {
+        inner.onInstantDeposit(vault, sender, receiver, assets, exactOut);
+    }
+
+    function onInstantRedeem(address vault, address sender, address receiver, uint128 assets, bool exactOut) external {
+        require(msg.sender == vault, "not the vault");
+        inner.onInstantRedeem(vault, sender, receiver, assets, exactOut);
+        (int128 fee,) = inner.quoteInstantRedeem(vault, sender, receiver, assets, exactOut);
+        redeemed[vault][sender] += exactOut ? assets + uint128(fee) : assets;
+        require(redeemed[vault][sender] <= cap, "window");
+    }
+
+    function canCredit(address vault, address owner, address controller) external view returns (bool) {
+        return inner.canCredit(vault, owner, controller);
     }
 }
 
@@ -91,6 +157,10 @@ contract FundOfFundsBasinTest is EndToEndFlows {
     IShareToken jtrsy;
     IShareToken fof;
 
+    /// @dev When set before `_setUpChain`, jTRSY's per-owner redeem window over the reserve policy.
+    uint128 jtrsyWindow;
+    WindowedReservePolicy jtrsyPolicy;
+
     /// @dev Called by each test rather than from `setUp`, which the inherited flows share.
     function _setUpChain() internal {
         _configurePool(true);
@@ -102,18 +172,23 @@ contract FundOfFundsBasinTest is EndToEndFlows {
         // The basin route is per venue, so it is deployed against one rather than by the protocol launch
         basin = new ERC20Basin(s.usdc, LP);
         basinRoute = new BasinLiquidityRoute(
-            basin, s.spoke, address(deployA.envoy()), deployA.accountingToken(), address(deployA.root())
+            basin, LP, s.spoke, address(deployA.envoy()), deployA.accountingToken(), address(deployA.root())
         );
+        basin.setLiquidityProvider(address(basinRoute), false, true);
         vaultRoute = deployA.vaultLiquidityRoute();
 
-        jtrsyVault = _deployVault(POOL_A, SC_1, address(basinRoute));
+        IInstantPolicy reserve = IInstantPolicy(address(s.reserveInstantPolicy));
+        if (jtrsyWindow != 0) jtrsyPolicy = new WindowedReservePolicy(reserve, jtrsyWindow);
+        jtrsyVault = _deployVault(
+            POOL_A, SC_1, address(basinRoute), jtrsyWindow != 0 ? IInstantPolicy(address(jtrsyPolicy)) : reserve
+        );
         jtrsy = IShareToken(jtrsyVault.share());
         _openInstantLane(POOL_A, jtrsyVault);
-        _enableBooking(POOL_A);
+        _enableBooking(POOL_A, jtrsyVault);
         _setLine(POOL_A, jtrsyVault, LINE);
 
         _createTopPool();
-        topVault = _deployVault(topPool, topSc, address(vaultRoute));
+        topVault = _deployVault(topPool, topSc, address(vaultRoute), reserve);
         fof = IShareToken(topVault.share());
         _openInstantLane(topPool, topVault);
 
@@ -132,9 +207,9 @@ contract FundOfFundsBasinTest is EndToEndFlows {
             abi.encode(IVaultLiquidityRoute.ConfigKind.Routes, address(topVault), abi.encode(routes))
         );
 
-        directVault = _deployVault(topPool, topSc, address(basinRoute));
+        directVault = _deployVault(topPool, topSc, address(basinRoute), reserve);
         _openInstantLane(topPool, directVault);
-        _enableBooking(topPool);
+        _enableBooking(topPool, directVault);
         _setLine(topPool, directVault, LINE);
 
         _investThroughTheTopPool();
@@ -193,9 +268,12 @@ contract FundOfFundsBasinTest is EndToEndFlows {
         vm.stopPrank();
     }
 
-    function _deployVault(PoolId poolId, ShareClassId scId, address route) internal returns (IAsyncVault vault) {
+    function _deployVault(PoolId poolId, ShareClassId scId, address route, IInstantPolicy instantPolicy)
+        internal
+        returns (IAsyncVault vault)
+    {
         VaultPlugins memory plugins = _defaultPlugins();
-        plugins.instantPolicy = IInstantPolicy(address(s.reserveInstantPolicy));
+        plugins.instantPolicy = instantPolicy;
         plugins.liquidityRoute = ILiquidityRoute(route);
         bytes memory payload = abi.encode(plugins, uint64(0), uint256(0));
         vault = IAsyncVault(s.vaultFactory.deploy(poolId, scId, address(s.usdc), 0, payload));
@@ -229,9 +307,9 @@ contract FundOfFundsBasinTest is EndToEndFlows {
     }
 
     /// @dev The route books each draw as the pool's liability: it deposits liability accounting tokens
-    ///      into the escrow, so it is a balance-sheet manager and a minter of the pool, and the token is
-    ///      a spoke asset.
-    function _enableBooking(PoolId poolId) internal {
+    ///      into the escrow, so it is a balance-sheet manager and a minter of the pool, and the vault's
+    ///      liability token is a spoke asset.
+    function _enableBooking(PoolId poolId, IAsyncVault vault) internal {
         vm.startPrank(FM);
         h.hub.updateManager{value: GAS}(
             poolId, s.centrifugeId, ManagerKind.Spoke, address(basinRoute).toBytes32(), true, REFUND
@@ -239,7 +317,7 @@ contract FundOfFundsBasinTest is EndToEndFlows {
         vm.stopPrank();
         _managerCall(poolId, address(deployA.accountingToken()), abi.encode(address(basinRoute).toBytes32(), true));
 
-        uint256 liabilityId = deployA.accountingToken().toTokenId(poolId, address(s.usdc), true);
+        uint256 liabilityId = basinRoute.liabilityId(address(vault));
         if (s.spokeRegistry.assetToId(address(deployA.accountingToken()), liabilityId).isNull()) {
             vm.prank(ANY);
             s.spoke.registerAsset{value: GAS}(h.centrifugeId, address(deployA.accountingToken()), liabilityId, ANY);
@@ -346,6 +424,52 @@ contract FundOfFundsBasinTest is EndToEndFlows {
         assertEq(s.usdc.balanceOf(LP), exit, "repaid to the liquidity provider");
         assertEq(basinRoute.receivable(address(jtrsyVault)), 0, "clearing the debt");
         assertEq(topVault.maxWithdraw(INVESTOR_A), LINE, "and reopening the line");
+    }
+
+    /// @dev A per-owner window on jTRSY sees the route, the one owner every routing pool exits as. Each top-level
+    ///      exit, by assets or by shares, records its draw against the route's window, which the top vault reports as
+    ///      its own capacity; an exit at that capacity fills the window, and then no routed exit goes through.
+    function testARoutedExitRecordsItsDrawInTheUnderlyingsWindow() public {
+        uint128 window = 300e6;
+        jtrsyWindow = window;
+        _setUpChain();
+        WindowedReservePolicy policy = jtrsyPolicy;
+        assertEq(topVault.maxWithdraw(INVESTOR_A), window, "the window bounds the route");
+
+        vm.prank(INVESTOR_A);
+        topVault.withdraw(100e6, INVESTOR_A);
+        assertEq(policy.redeemed(address(jtrsyVault), address(vaultRoute)), 100e6, "the draw is the route's");
+        assertEq(topVault.maxWithdraw(INVESTOR_A), window - 100e6, "and the top vault reports what is left");
+
+        uint256 max = topVault.maxRedeem(INVESTOR_A);
+        vm.prank(INVESTOR_A);
+        topVault.redeem(max, INVESTOR_A);
+        assertEq(policy.redeemed(address(jtrsyVault), address(vaultRoute)), window, "a redeem at the maximum fills it");
+        assertEq(topVault.maxWithdraw(INVESTOR_A), 0, "which closes the routed lane");
+
+        vm.prank(INVESTOR_A);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        topVault.withdraw(1, INVESTOR_A);
+    }
+
+    /// @dev The reserve policy's redeem allowlist reads zero capacity for an owner off it, and the vault checks the
+    ///      capacity before the hook, so both exits refuse that owner on capacity, never reaching the allowlist.
+    function testAnOwnerOffTheRedeemAllowlistIsRefusedOnCapacity() public {
+        _setUpChain();
+        bytes memory terms = abi.encode(address(0), uint16(0), uint16(0), true, false, true, 10 * DEPOSIT);
+        _managerCall(
+            topPool,
+            address(s.reserveInstantPolicy),
+            abi.encode(IReserveInstantPolicy.ConfigKind.Terms, address(topVault), terms)
+        );
+        assertEq(topVault.maxWithdraw(INVESTOR_A), 0, "the view reads the allowlist");
+
+        vm.startPrank(INVESTOR_A);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        topVault.withdraw(100e6, INVESTOR_A);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        topVault.redeem(100e18, INVESTOR_A);
+        vm.stopPrank();
     }
 
     /// @dev When the route's capacity is the pool's whole position in the underlying, not the underlying's

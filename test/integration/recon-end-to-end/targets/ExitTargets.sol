@@ -17,8 +17,8 @@ import {vm} from "@chimera/Hevm.sol";
 ///         handler returns instead of reverting when `_failureCount` moved and the invariant reports it.
 ///
 ///         The rescue, in order:
-///           1. Every open bucket of every live vault is flushed (a per-period window is closed by moving to the
-///              next period; nothing else moves time).
+///           1. Every open bucket of every live vault is flushed (a per-period window is closed by moving past its
+///              end, hour by hour; nothing else moves time).
 ///           2. The hub fills every outstanding order of pool A in full, at the current prices; an order it cannot
 ///              fill is cancelled instead. Deposits go first or last by the seed, so the order is explored.
 ///           3. Every investor that can claim folds its slices and claims both sides to zero, the controller itself
@@ -46,7 +46,8 @@ import {vm} from "@chimera/Hevm.sol";
 ///           - An oracle that refuses the price closes the instant lane, so step 5 stands down; the async steps do
 ///             not depend on it.
 ///         The loops are bounded by gas (`EXIT_GAS_BUDGET`), not by count: a rescue that runs out of budget asserts
-///         none of the end-state claims, since it did not reach the end state.
+///         none of the end-state claims, since it did not reach the end state. A Foundry test that asserts the end state
+///         rather than the gas passes no bound, since Foundry has no per-call limit.
 abstract contract ExitTargets is FlowTargets {
     /// @dev Thrown at the end of every rescue that found nothing wrong, so none of its state changes survive.
     error ExitRehearsalEnded();
@@ -59,6 +60,7 @@ abstract contract ExitTargets is FlowTargets {
     /// @dev What one rescue did, kept in memory to stay clear of the stack limit.
     struct Rescue {
         uint256 gas0;
+        uint256 budget;
         uint256 start;
         bool redeemsFirst;
         /// @dev The budget ran out: the end state was not reached, so it is not asserted.
@@ -88,9 +90,14 @@ abstract contract ExitTargets is FlowTargets {
         revert ExitRehearsalEnded();
     }
 
-    function _everyoneCanLeave(uint256 seed) internal returns (Rescue memory s) {
+    function _everyoneCanLeave(uint256 seed) internal returns (Rescue memory) {
+        return _everyoneCanLeave(seed, EXIT_GAS_BUDGET);
+    }
+
+    function _everyoneCanLeave(uint256 seed, uint256 budget) internal returns (Rescue memory s) {
         siblingBudget = 0;
         s.gas0 = gasleft();
+        s.budget = budget;
         s.start = seed;
         s.redeemsFirst = seed / 7 % 2 == 1;
 
@@ -114,14 +121,14 @@ abstract contract ExitTargets is FlowTargets {
 
     /// @dev A bucket still holding a queue is pushed to the hub, closing its window first if the policy needs it.
     ///      A live vault's open queue is always sent (`vault_flushAnyKind` holds a flush to this too), so one that
-    ///      is not is a failure; a window that is still open after the move to the next period stays out.
+    ///      is not is a failure; a window that is still open after the moves to its end stays out.
     function _exitFlush(Rescue memory s) internal {
         uint256 n = reqs.length;
         for (uint256 i; i < n; i++) {
             Req memory r = reqs[(s.start + i) % n];
             if (_exitRetired(r.vault) || vaults[r.vault].bucket(uint96(r.requestId)).queued == 0) continue;
             if (!_exitBudget(s)) return;
-            if (!_isClosed(r)) vm.warp((block.timestamp / PERIOD + 1) * PERIOD);
+            _closeWindow(r);
             if (!_isClosed(r)) {
                 s.blocked |= 1 << r.vault;
                 continue;
@@ -272,7 +279,7 @@ abstract contract ExitTargets is FlowTargets {
 
     /// @dev Whether the rescue may start another step; once it may not, it stays out for good.
     function _exitBudget(Rescue memory s) internal view returns (bool) {
-        if (s.gas0 - gasleft() > EXIT_GAS_BUDGET) s.incomplete = true;
+        if (s.gas0 - gasleft() > s.budget) s.incomplete = true;
         return !s.incomplete;
     }
 }

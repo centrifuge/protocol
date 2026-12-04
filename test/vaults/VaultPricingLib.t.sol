@@ -147,8 +147,8 @@ contract VaultPricingLibTest is Test {
         uint128 pps
     ) public pure {
         Setup memory s = _setup(assetDecimals, shareDecimals, ppa, pps);
-        uint256 shares = _sharesRef(amount, s, DOWN);
-        uint256 assets = _assetsRef(amount, s, DOWN);
+        uint256 shares = _sharesRef(amount, s, UP);
+        uint256 assets = _assetsRef(amount, s, UP);
         assertEq(
             VaultPricingLib.sharesEstimate(amount, s.assetDecimals, s.shareDecimals, s.ppa, s.pps),
             MathLib.min(shares, type(uint128).max)

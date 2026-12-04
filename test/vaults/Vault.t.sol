@@ -1149,13 +1149,13 @@ contract VaultTest is Test {
         });
         Vault asyncOnly = new Vault(POOL, SC, address(asset), ASSET_ID, IShareToken(address(share)), config);
 
-        vm.expectRevert();
+        vm.expectRevert(IVaultErrors.ExceedsDepositLimits.selector);
         asyncOnly.previewDeposit(1_000e6);
-        vm.expectRevert();
+        vm.expectRevert(IVaultErrors.ExceedsDepositLimits.selector);
         asyncOnly.previewMint(1_000e18);
-        vm.expectRevert();
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
         asyncOnly.previewWithdraw(1_000e6);
-        vm.expectRevert();
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
         asyncOnly.previewRedeem(1_000e18);
     }
 

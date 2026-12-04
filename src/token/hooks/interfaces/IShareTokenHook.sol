@@ -6,8 +6,24 @@ import {IEscrowProvider} from "../../../core/spoke/factories/interfaces/IEscrowF
 
 import {IRoot} from "../../../admin/interfaces/IRoot.sol";
 
-import {IRoleHook} from "../../interfaces/IRoleHook.sol";
+import {IRoleHook, Role} from "../../interfaces/IRoleHook.sol";
 import {ITransferHook} from "../../interfaces/ITransferHook.sol";
+
+/// @notice Who a role admits, beyond not being frozen. `Nobody` is the zero value, so a role a mask leaves unset
+///         admits no one.
+enum Access {
+    /// @dev No account, whether a member or not. A flavor that sets `transfer` to it also refuses an escrow as the
+    ///      receiver of a plain transfer; a redeem request moves its shares by an authorized transfer, which only
+    ///      `exit` gates. The issuance that fills a deposit is a mint, decided as `entry`, and a vault handing
+    ///      revoked shares to the spoke is a fulfillment, so both still pass.
+    Nobody,
+    /// @dev A live member, or an escrow. For the roles that take or hold shares (`entry`, `transfer`) also an endorsed
+    ///      contract, since it holds shares mid-flow for the protocol; the roles that leave the pool (`exit`, `burn`,
+    ///      `payout`) refuse one, since an endorsed public relay would otherwise let anyone exit through it.
+    Members,
+    /// @dev Any account that is not frozen
+    Anyone
+}
 
 /// @title  IShareTokenHook
 /// @notice Interface for the base restriction hook: real ERC20 legs arrive via `ITransferHook`, and the role checks
@@ -23,15 +39,17 @@ interface IShareTokenHook is ITransferHook, IRoleHook {
 
     /// @notice What a share movement is, read off its endpoints in this order of precedence.
     enum Kind {
-        /// @dev A mint to a holder, including a vault's instant issuance
+        /// @dev A mint to anyone but the cross-chain source: a holder, a vault's instant issuance, or an escrow, the
+        ///      issuance that fills a deposit
         Mint,
         /// @dev Shares leaving an escrow for a holder: the delivery of a deposit claim
         Release,
-        /// @dev The spoke burning the shares it holds: the revocation of redeemed shares
+        /// @dev The revocation of redeemed shares: a vault of the token's share class handing them to the spoke,
+        ///      and the spoke burning them
         Fulfill,
         /// @dev A holder's shares burned directly, which no vault path does: what a ward burning a balance produces
         Burn,
-        /// @dev Every other movement, including a mint into an escrow and the cross-chain sends and receipts
+        /// @dev Every other movement, including the cross-chain sends and receipts and the registrar's bridge check
         Transfer
     }
 
@@ -57,16 +75,16 @@ interface IShareTokenHook is ITransferHook, IRoleHook {
     // State variable getters
     //----------------------------------------------------------------------------------------------
 
-    /// @notice The bit of a user's hook data that marks the account frozen. The hook data is laid out as the
-    ///         memberlist valid-until timestamp in the high 64 bits, this bit at position 0, and bits 1 to 63 free for
-    ///         a hook that stores more per investor. `updateMember`, `freeze` and `unfreeze` change only the bits they
-    ///         own.
+    /// @notice The bit of a user's hook data that marks the account frozen. The hook data's layout is set out on
+    ///         `ShareTokenHook`. `updateMember`, `freeze` and `unfreeze` change only the bits they own.
     function FREEZE_BIT() external view returns (uint8);
 
-    /// @notice The flavor this hook was deployed as: the mask of roles that ask for membership, beyond not being
-    ///         frozen, as set out in `HookPolicies`. Both the transfer check and the role check follow it, so the two
-    ///         cannot disagree about who may do what.
-    function policy() external view returns (uint8);
+    /// @notice The flavor this hook was deployed as, encoded as in `HookPolicies`. Both the transfer check and the
+    ///         role check follow it, so the two cannot disagree about who may do what. `access` reads it per role.
+    function policy() external view returns (uint16);
+
+    /// @notice Who `role` admits under this hook's flavor, beyond not being frozen.
+    function access(Role role) external view returns (Access);
 
     /// @notice Root authority that manages ward permissions and timelocked upgrades
     function root() external view returns (IRoot);
@@ -87,8 +105,8 @@ interface IShareTokenHook is ITransferHook, IRoleHook {
     // Classification
     //----------------------------------------------------------------------------------------------
 
-    /// @notice The kind of a movement of shares from `from` to `to`
-    function leg(address from, address to) external view returns (Kind);
+    /// @notice The kind of a movement of `token`'s shares from `from` to `to`
+    function leg(address token, address from, address to) external view returns (Kind);
 
     /// @notice Whether the address is an escrow deployed by the escrow factory
     function isEscrow(address addr) external view returns (bool);

@@ -16,12 +16,13 @@ abstract contract NavTargets is FlowTargets {
     {
         uint256 i = assetSeed % 4;
         uint16 net = navAssets[i].centrifugeId();
+        uint256 unit = _navUnit(i);
         uint128 delta;
         if (isIncrease) {
-            delta = uint128(between(amount, 1, 1e9 * 10 ** navDecimals[i]));
+            delta = uint128(_wholeUnits(between(amount, unit, 1e9 * 10 ** navDecimals[i]), unit));
         } else {
             if (ghostNavAmount[i] == 0) return;
-            delta = uint128(between(amount, 1, ghostNavAmount[i]));
+            delta = uint128(_wholeUnits(between(amount, unit, ghostNavAmount[i]), unit));
         }
 
         hubHandler.updateAssets(net, poolN, scN, navAssets[i], delta, isIncrease, isSnapshot, ghostNavNonce[net]++);

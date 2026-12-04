@@ -83,6 +83,7 @@ abstract contract FoundryHarness is Test, TargetFunctions {
         property_extremeAmountsAreDefined();
         property_shareTokenIdentity();
         property_claimableMatchesOwedLessClaimed();
+        property_claimableRequestsNeedTheLedgerUnit();
         property_actorClaimableMatchesOwedLessClaimed();
         property_actorGhostsSumToVaultGhosts();
         property_shareCustodyEquality();
@@ -150,7 +151,9 @@ abstract contract FoundryHarness is Test, TargetFunctions {
     ///      the listed selectors, so a repeat weights the pick. A claim needs a request, a settlement and
     ///      a claim by the same controller to line up, which a uniform pick over 48 handlers rarely does.
     function _handlers() internal pure returns (bytes4[] memory selectors) {
-        bytes4[84] memory once = [
+        bytes4[86] memory once = [
+            this.keeper_flushNoticeWindows.selector,
+            this.rebate_setRate.selector,
             this.hub_lapseMember.selector,
             this.hub_setSponsors.selector,
             this.flow_manyWindows.selector,

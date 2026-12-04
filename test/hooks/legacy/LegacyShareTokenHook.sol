@@ -19,7 +19,7 @@ import {IRoot} from "../../../src/admin/interfaces/IRoot.sol";
 
 import {IFreezable} from "../../../src/token/hooks/interfaces/IFreezable.sol";
 import {IMemberlist} from "../../../src/token/hooks/interfaces/IMemberlist.sol";
-import {IShareTokenHook} from "../../../src/token/hooks/interfaces/IShareTokenHook.sol";
+import {IShareTokenHook, Access} from "../../../src/token/hooks/interfaces/IShareTokenHook.sol";
 import {
     UpdateRestrictionType,
     UpdateRestrictionMessageLib
@@ -27,8 +27,8 @@ import {
 
 import {VaultAction} from "../mocks/VaultActionCheck.sol";
 
-import {RoleCheck} from "../../../src/token/interfaces/IRoleHook.sol";
 import {IShareToken} from "../../../src/token/interfaces/IShareToken.sol";
+import {Role, RoleCheck} from "../../../src/token/interfaces/IRoleHook.sol";
 import {ITransferHook, HookData} from "../../../src/token/interfaces/ITransferHook.sol";
 
 /// @title  LegacyShareTokenHook
@@ -123,12 +123,18 @@ abstract contract LegacyShareTokenHook is Auth, IMemberlist, IFreezable, IManage
         returns (bool);
 
     /// @dev Not part of the legacy hook; the interface asks for it, and the legacy flavors have no table to read.
-    function policy() external pure returns (uint8) {
+    function policy() external pure returns (uint16) {
+        revert();
+    }
+
+    /// @dev Not part of the legacy hook, for the same reason as `policy`.
+    function access(Role) external pure returns (Access) {
         revert();
     }
 
     /// @dev Not part of the legacy hook; the interface now asks for it, answered from the legacy classifiers.
-    function leg(address from, address to) external view returns (Kind) {
+    function leg(address, address from, address to) external view returns (Kind) {
+        if (from == address(0) && isEscrow(to)) return Kind.Mint;
         if (isIssuance(from, to)) return Kind.Mint;
         if (isDepositClaim(from, to)) return Kind.Release;
         if (isRedeemFulfillment(from, to)) return Kind.Fulfill;

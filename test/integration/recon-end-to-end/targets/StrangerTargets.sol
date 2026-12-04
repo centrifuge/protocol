@@ -34,8 +34,8 @@ import {BaseTargetFunctions} from "@chimera/BaseTargetFunctions.sol";
 ///         role the entry point asks for. The tester is warded on every protocol contract (and `FM`, `BSM` hold
 ///         the pool's manager roles), so a call made without a prank passes `auth` and proves nothing: every call
 ///         here is pranked as a stranger or as the holder of a DIFFERENT role (the pool B manager, the balance-sheet
-///         manager, the auxiliary manager, a feeder, the liquidity provider, a vault, a request manager, another
-///         protocol contract), and must revert. Where the contract's error is knowable the revert is asserted to be
+///         manager, the auxiliary manager, a feeder, the basin route's liquidity provider and a second provider of the
+///         basin, a vault, a request manager, another protocol contract), and must revert. Where the contract's error is knowable the revert is asserted to be
 ///         THAT error, so a call refused for a bad argument instead of for the role does not count.
 ///
 /// @dev    The list is derived from `src` by grepping the modifiers and guards (`auth`, `onlyManager`, `enforced`,
@@ -106,7 +106,7 @@ abstract contract StrangerTargets is BaseTargetFunctions, Properties {
     ///      target it relays to, with one selector) are only asserted to revert. The `VaultRouter` entries name the
     ///      check that must fire: the owner check comes first, so a stranger's own controller leaves it alone.
     /// @dev The number of entries `_entry` knows; `StrangerTargets.t.sol` fails if it falls out of step.
-    uint256 internal constant ENTRIES = 210;
+    uint256 internal constant ENTRIES = 211;
 
     /// @dev Holds the manager role of pool B only: a manager, but of another pool.
     address internal constant OTHER_FM = address(0xF001);
@@ -185,13 +185,14 @@ abstract contract StrangerTargets is BaseTargetFunctions, Properties {
     ///      balance-sheet and auxiliary managers, vaults, request managers and protocol contracts that are wards
     ///      of other contracts but not of the target.
     function _candidates() internal view returns (address[] memory c) {
-        c = new address[](34);
+        c = new address[](35);
         uint256 n;
         c[n++] = OUTSIDER;
         c[n++] = actors[0];
         c[n++] = actors[1];
         c[n++] = actors[2];
         c[n++] = LP;
+        c[n++] = OTHER_LP;
         c[n++] = FEEDER;
         c[n++] = FEE_RECIPIENT;
         c[n++] = INVESTOR_B;
@@ -2118,6 +2119,16 @@ abstract contract StrangerTargets is BaseTargetFunctions, Properties {
                 "BasinLiquidityRoute.setCredit",
                 address(basinRoute),
                 abi.encodeCall(basinRoute.setCredit, (address(vaults[3]), type(uint128).max)),
+                NOT_LP,
+                F,
+                LP
+            );
+        }
+        if (i == n++) {
+            return _f(
+                "BasinLiquidityRoute.withdrawLiquidity",
+                address(basinRoute),
+                abi.encodeCall(basinRoute.withdrawLiquidity, (address(usdc), 1)),
                 NOT_LP,
                 F,
                 LP

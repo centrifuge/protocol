@@ -12,7 +12,7 @@ contract DilutionReachability is FoundryHarness {
     function testInstantLaneNonDilution() public {
         _holders();
         for (uint256 i; i < 16; i++) {
-            vault_instantDeposit(i, i % 2 == 1, 1_234_567 + i * 7_920, i % 4 >= 2);
+            vault_instantDeposit(i, i % 2 == 1, ONE_ASSET + 234_567 + i * 7_920, i % 4 >= 2);
             vault_instantRedeem(i, i % 2 == 1, 777_777_777_777_777 + i * 31_337, i % 4 >= 2);
         }
         _assertNoFailures();
@@ -38,7 +38,7 @@ contract DilutionReachability is FoundryHarness {
             vault_claimDeposit(i, i, type(uint256).max, i % 2 == 0);
             vault_claimRedeem(i, i, type(uint256).max, i % 2 == 0);
             vault_requestDeposit(i, i, i + 1, ONE_ASSET);
-            vault_instantDeposit(i, i % 2 == 1, 5_000_001 + i * 8, false);
+            vault_instantDeposit(i, i % 2 == 1, 5 * ONE_ASSET + 1 + i * 8, false);
         }
         _assertNoFailures();
         assertGt(ghost_siblingChecks, 20, "the sibling check never ran");

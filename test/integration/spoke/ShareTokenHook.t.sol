@@ -22,6 +22,7 @@ contract ShareTokenHookIntegrationTest is FullDeployer, Test {
     address constant USER = address(0x1234);
     address constant ACTOR_A = address(0xAC7A1);
     address constant ACTOR_B = address(0xAC7A2);
+    address constant TOKEN = address(0x70CE);
     PoolId constant TEST_POOL_ID = PoolId.wrap(999);
 
     ShareTokenHook public correctHook;
@@ -68,12 +69,12 @@ contract ShareTokenHookIntegrationTest is FullDeployer, Test {
     function testConfigurationValidation() public {
         assertEq(address(fullRestrictionsHook.spoke()), address(spoke), "hook must use the spoke");
         assertEq(
-            uint8(fullRestrictionsHook.leg(address(spoke), address(0))),
+            uint8(fullRestrictionsHook.leg(TOKEN, address(spoke), address(0))),
             uint8(IShareTokenHook.Kind.Fulfill),
             "the spoke's burn is a fulfillment"
         );
         assertEq(
-            uint8(fullRestrictionsHook.leg(makeAddr("nonSpokeBurner"), address(0))),
+            uint8(fullRestrictionsHook.leg(TOKEN, makeAddr("nonSpokeBurner"), address(0))),
             uint8(IShareTokenHook.Kind.Burn),
             "another burner is a holder's own burn"
         );
@@ -83,7 +84,7 @@ contract ShareTokenHookIntegrationTest is FullDeployer, Test {
     function testLegsOfTheLifecycle() public view {
         _assertLeg(address(0), USER, IShareTokenHook.Kind.Mint);
         _assertLeg(address(0), address(spoke), IShareTokenHook.Kind.Mint);
-        _assertLeg(address(0), escrow, IShareTokenHook.Kind.Transfer);
+        _assertLeg(address(0), escrow, IShareTokenHook.Kind.Mint);
 
         _assertLeg(escrow, USER, IShareTokenHook.Kind.Release);
         _assertLeg(escrow, address(spoke), IShareTokenHook.Kind.Release);
@@ -112,7 +113,7 @@ contract ShareTokenHookIntegrationTest is FullDeployer, Test {
     }
 
     function _assertLeg(address from, address to, IShareTokenHook.Kind expected) internal view {
-        assertEq(uint8(correctHook.leg(from, to)), uint8(expected));
+        assertEq(uint8(correctHook.leg(TOKEN, from, to)), uint8(expected));
     }
 
     /// @dev Every endorsed address must be enumerated here: the fuzzer seeds its address dictionary from
@@ -122,13 +123,14 @@ contract ShareTokenHookIntegrationTest is FullDeployer, Test {
         // account that should not be endorsed
         vm.assume(
             notEndorsed != address(spoke) && notEndorsed != address(spokeHandler) && notEndorsed != address(tokenBridge)
-                && notEndorsed != address(shareManager) && notEndorsed != escrow
+                && notEndorsed != address(shareManager) && notEndorsed != address(vaultRouter) && notEndorsed != escrow
         );
 
         assertTrue(root.endorsed(address(spoke)), "spoke must be endorsed");
         assertTrue(root.endorsed(address(spokeHandler)), "spokeHandler must be endorsed");
         assertTrue(root.endorsed(address(tokenBridge)), "tokenBridge must be endorsed");
         assertTrue(root.endorsed(address(shareManager)), "shareManager must be endorsed");
+        assertTrue(root.endorsed(address(vaultRouter)), "vaultRouter must be endorsed");
 
         assertFalse(root.endorsed(escrow));
         assertFalse(root.endorsed(notEndorsed));

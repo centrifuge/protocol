@@ -65,8 +65,13 @@ uint8 internal constant USDC_DECIMALS = 6;     // the asset's decimals
 ```
 
 The protocol takes 0 to 18 for both (`MAX_DECIMALS`), and the pool currency must have the share token's decimals.
-The Foundry suite passes at 6/18 (default), 8/18, 18/18 and 6/8 (asset/share). A new literal such as `1e6` or `1e18`
-in a handler or reproducer breaks the other profiles: write `n * ONE_ASSET` or `n * ONE_SHARE` instead.
+The Foundry suite passes at 6/18 (default), 8/18, 18/18, 18/6 and 6/8 (asset/share); CI reruns it at 18/6
+(`tests.yml`). One gap: an 18-decimal asset makes each fill cost more, and in the heavier exit scenarios the rescue
+handler then runs out of its gas budget (`EXIT_GAS_BUDGET`, sized to the fuzzers' 12.5M call limit) and stops without
+judging the end state. The Foundry tests that assert the end state run the rescue without that budget, so they pass,
+but at those decimals no test shows that the fuzzers' rescue reaches it. A new literal such as `1e6` or `1e18` in a handler or reproducer breaks the other
+profiles: write `n * ONE_ASSET` or `n * ONE_SHARE` instead. A reproducer whose amount picks a handler branch by its
+residue (`amount % UNCLAMPED`) keeps the residue: `ONE_ASSET + 234_567`, not `1_234_567 * ONE_ASSET / 1e6`.
 
 ## Layout
 
@@ -80,10 +85,14 @@ in a handler or reproducer breaks the other profiles: write `n * ONE_ASSET` or `
 | `FoundryHarness.sol` | Foundry harness: the fuzz target, `assertProperties` and the assertions. Every Foundry contract here inherits it alone, so none reruns another's tests |
 | `CryticToFoundry.sol` | Foundry entrypoint: the non-vacuity tests and reproducers |
 
-**Pools.** Pool A is the one the fuzzer drives: USDC and pool C's share token as holdings, and four vaults,
-per-request (transferable), per-period (one-hour windows, folded on claim), instant backed by
-`VaultLiquidityRoute`, and per-investor instant backed by `BasinLiquidityRoute` over a mock venue, which books
-each draw as a pool A liability (`property_basinDebtIsBooked`). Pool C is
+**Pools.** Pool A is the one the fuzzer drives: USDC and pool C's share token as holdings, and five vaults in
+`vaults`: per-request (transferable); per-period with notices (one-hour windows starting 20 minutes past the hour,
+deposits 30 minutes and redemptions 90 minutes ahead, so up to three windows of a side are open at once and a keeper,
+`keeper_flushNoticeWindows`, sends the closed ones; horizon 3, the smallest it allows, so a gift gets one slot);
+instant backed by `VaultLiquidityRoute`; per-investor instant backed by `BasinLiquidityRoute` over a mock venue, which
+books each draw as a pool A liability (`property_basinDebtIsBooked`); and per-period without a notice at horizon 8,
+which reaches the overflow slots. Beside them, `rebateVault` rebates every instant trade at a rate `rebate_setRate`
+moves up to 200%. A window is closed by moving hour by hour past its end (`_closeWindow`). Pool C is
 the fund pool A invests in, through an instant vault the route redeems on demand. Pool B is configured with
 live positions in setup and never targeted, so `property_poolBIsUntouched` catches any write that crosses a
 pool boundary. Pool P has no vault and runs under a second `StdHubPolicy` from setup, configured the way pool A's is

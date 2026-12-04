@@ -13,6 +13,7 @@ import {IERC7540Deposit, IERC7540Operator} from "../../src/misc/interfaces/IERC7
 import {PoolId} from "../../src/core/types/PoolId.sol";
 import {ISpoke} from "../../src/core/spoke/interfaces/ISpoke.sol";
 import {ShareClassId} from "../../src/core/types/ShareClassId.sol";
+import {IEscrow} from "../../src/core/spoke/interfaces/IEscrow.sol";
 import {AssetId, newAssetId} from "../../src/core/types/AssetId.sol";
 import {ISpokeRegistry, VaultDetails} from "../../src/core/spoke/interfaces/ISpokeRegistry.sol";
 
@@ -169,7 +170,8 @@ contract VaultGuardsTest is Test {
     }
 
     /// @dev A retained fee, which the pool keeps rather than paying out: it reaches the escrow (or
-    ///      stays in it) but backs no shares, so it accrues to the holders who were already there.
+    ///      stays in it) but backs no shares, so it accrues to every holder after the trade, a deposit's
+    ///      new shares included.
     function _instantRetained(uint128 retained) internal {
         vm.mockCall(
             instantPolicy,
@@ -349,7 +351,7 @@ contract VaultGuardsTest is Test {
     }
 
     /// @dev ERC-4626: the 3-arg `withdraw`/`redeem` by the owner reach the instant lane like the 2-arg forms.
-    ///      An operator's call is a claim only, since the instant path burns the caller's shares.
+    ///      An operator's call is a claim only: it manages the owner's requests, not instant sales of its shares.
     function testThreeArgExitsByTheOwnerTradeInstantly() public {
         vm.expectCall(spoke, abi.encodeWithSelector(ISpoke.revoke.selector, POOL, SC, uint128(1_000e18)));
         vm.prank(controller);
@@ -464,6 +466,84 @@ contract VaultGuardsTest is Test {
         vm.prank(controller);
         assertEq(v.mint(1_000e18, receiver, controller), 1_000e6, "the claim pays out unlinked");
         assertEq(v.maxMint(controller), 0);
+    }
+
+    /// @dev A vault with no request policy is plain ERC-4626, whose `redeem` and `withdraw` take a holder's share
+    ///      allowance: the spender exits instantly for the owner, on the owner's capacity and fee, and the burn
+    ///      spends the spender's allowance.
+    function testAnInstantOnlyVaultLetsASpenderExitOnTheOwnersAllowance() public {
+        Vault instantOnly = _vaultWith(address(0), instantPolicy);
+        address spender = makeAddr("spender");
+
+        vm.expectCall(
+            instantPolicy, abi.encodeCall(IInstantPolicy.maxInstantRedeem, (address(instantOnly), controller))
+        );
+        vm.expectCall(
+            spoke,
+            abi.encodeWithSelector(
+                ISpoke.transferSharesFrom.selector, POOL, SC, spender, controller, address(instantOnly), uint256(100e18)
+            )
+        );
+        vm.expectEmit(true, true, true, false, address(instantOnly));
+        emit IERC7575.Withdraw(spender, receiver, controller, 0, 0);
+        vm.expectEmit(true, true, false, false, address(instantOnly));
+        emit IVaultEvents.InstantFees(controller, receiver, false, 0, 0, address(0), 0, 0, ZERO, ZERO);
+        vm.prank(spender);
+        instantOnly.redeem(100e18, receiver, controller);
+
+        vm.expectCall(
+            spoke,
+            abi.encodeWithSelector(
+                ISpoke.transferSharesFrom.selector, POOL, SC, spender, controller, address(instantOnly)
+            )
+        );
+        vm.prank(spender);
+        instantOnly.withdraw(50e6, receiver, controller);
+    }
+
+    /// @dev A fully-async vault routes an idle caller to the claim, which refuses it with the vault's own error,
+    ///      and its `max*` read zero without asking the oracle.
+    function testAFullyAsyncVaultRefusesIdleCallsByName() public {
+        Vault asyncOnly = _vaultWith(address(requestPolicy), address(0));
+
+        vm.startPrank(controller);
+        vm.expectRevert(IVaultErrors.ExceedsDepositLimits.selector);
+        asyncOnly.deposit(1e6, receiver);
+        vm.expectRevert(IVaultErrors.ExceedsDepositLimits.selector);
+        asyncOnly.mint(1e18, receiver);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        asyncOnly.withdraw(1e6, receiver);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        asyncOnly.redeem(1e18, receiver);
+        vm.stopPrank();
+
+        vm.mockCallRevert(oracle, abi.encodeWithSelector(IVaultOracle.prices.selector), "");
+        assertEq(asyncOnly.maxDeposit(controller), 0, "maxDeposit");
+        assertEq(asyncOnly.maxMint(controller), 0, "maxMint");
+        assertEq(asyncOnly.maxWithdraw(controller), 0, "maxWithdraw");
+        assertEq(asyncOnly.maxRedeem(controller), 0, "maxRedeem");
+    }
+
+    /// @dev With neither policy every 3-argument exit takes the instant lane, which has no policy to price it.
+    function testAVaultWithNeitherPolicyRefusesExitsByName(uint128 assets, uint128 shares) public {
+        Vault neither = _vaultWith(address(0), address(0));
+        address spender = makeAddr("spender");
+        assets = uint128(bound(assets, 1, type(uint128).max));
+        shares = uint128(bound(shares, 1e18, 1e30));
+
+        vm.startPrank(spender);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        neither.withdraw(assets, receiver, controller);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        neither.redeem(shares, receiver, controller);
+        vm.stopPrank();
+
+        vm.startPrank(controller);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        neither.withdraw(assets, receiver);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        neither.redeem(shares, receiver);
+        vm.stopPrank();
     }
 
     function testThreeArgClaimsRequireTheControllerOrItsOperator() public {
@@ -960,6 +1040,210 @@ contract VaultGuardsTest is Test {
 
     function _requestIdOf(IAsyncVault grouped, uint96 localId) internal pure returns (uint256) {
         return VaultRequestIdLib.from(address(grouped), localId).raw();
+    }
+
+    //----------------------------------------------------------------------------------------------
+    // Partial fills of a shared window
+    //----------------------------------------------------------------------------------------------
+
+    /// @dev A fold between two partial fills, the first leaving the controller's slice with assets but no shares,
+    ///      credits the first fill's assets with the second fill's share rather than dropping them: `deposit` of the
+    ///      whole asset figure then claims it. `fill` is the second fill's assets and shares.
+    function testAFoldBetweenTwoPartialFillsKeepsTheFirstFillsAssets(uint128 fill) public {
+        fill = uint128(bound(fill, 2, 998));
+        IAsyncVault grouped = IAsyncVault(address(_perPeriodVault()));
+        address other = makeAddr("other");
+
+        vm.prank(controller);
+        uint96 localId = uint96(grouped.requestDeposit(2, controller, controller));
+        vm.prank(other);
+        grouped.requestDeposit(1_998, other, other);
+        vm.warp(block.timestamp + 1 days);
+        grouped.flushRequest(localId);
+
+        // 1 asset and 0 shares of the 1,000 for 999
+        _fillDeposit(grouped, localId, 1_000, 999);
+        grouped.foldRequest(localId, controller);
+        assertEq(grouped.claimableDepositRequest(0, controller), 0, "nothing creditable yet");
+        assertEq(
+            grouped.pendingDepositRequest(_requestIdOf(grouped, localId), controller), 2, "the asset stays pending"
+        );
+
+        // The slice is now 1 asset and 1 share, the asset being the first fill's
+        _fillDeposit(grouped, localId, fill, fill);
+        vm.expectEmit(address(grouped));
+        emit IVaultEvents.DepositClaimable(_requestIdOf(grouped, localId), controller, 1, 1);
+        grouped.foldRequest(localId, controller);
+        assertEq(grouped.claimableDepositRequest(0, controller), 1, "the first fill's asset is credited");
+
+        vm.prank(controller);
+        assertEq(grouped.deposit(1, receiver, controller), 1, "the whole asset figure claims the share");
+    }
+
+    /// @dev The redeem-side mirror: a slice with shares but no assets keeps its shares for the fill that pays it.
+    function testAFoldBetweenTwoPartialRedeemFillsKeepsTheFirstFillsShares() public {
+        IAsyncVault grouped = IAsyncVault(address(_perPeriodVault()));
+        address other = makeAddr("other");
+
+        vm.prank(controller);
+        uint96 localId = uint96(grouped.requestRedeem(2, controller, controller));
+        vm.prank(other);
+        grouped.requestRedeem(1_998, other, other);
+        vm.warp(block.timestamp + 1 days);
+        grouped.flushRequest(localId);
+
+        _fillRedeem(grouped, localId, 1_000, 999);
+        grouped.foldRequest(localId, controller);
+        _fillRedeem(grouped, localId, 2, 2);
+        vm.expectEmit(address(grouped));
+        emit IVaultEvents.RedeemClaimable(_requestIdOf(grouped, localId), controller, 1, 1);
+        grouped.foldRequest(localId, controller);
+
+        vm.prank(controller);
+        assertEq(grouped.redeem(1, receiver, controller), 1, "the whole share figure claims the asset");
+    }
+
+    /// @dev A claim between two folds of a slice can leave the deposit ledger holding assets with no shares: the
+    ///      second fill adds the slice's second asset but no share. No claim can take those assets, so the request
+    ///      view reads none of them, and the claim it would have promised reverts.
+    function testAClaimBetweenFillsLeavesNoAssetsClaimable() public {
+        IAsyncVault grouped = IAsyncVault(address(_perPeriodVault()));
+        address other = makeAddr("other");
+
+        vm.prank(controller);
+        uint256 requestId = grouped.requestDeposit(2, controller, controller);
+        uint96 localId = uint96(requestId);
+        vm.prank(other);
+        grouped.requestDeposit(1_998, other, other);
+        vm.warp(block.timestamp + 1 days);
+        grouped.flushRequest(localId);
+
+        _fillDeposit(grouped, localId, 1_000, 1_000);
+        grouped.foldRequest(localId, controller);
+        vm.prank(controller);
+        assertEq(grouped.deposit(1, receiver, controller), 1, "the first fill's share is claimed");
+
+        // The slice is now 2 assets and 1 share, so the fold credits 1 asset and no share.
+        _fillDeposit(grouped, localId, 1_000, 998);
+        grouped.foldRequest(localId, controller);
+
+        assertEq(grouped.claimableDepositRequest(0, controller), 0, "an asset with no share is not claimable");
+        assertEq(grouped.claimableMint(controller), 0, "nor is any share");
+        assertEq(grouped.pendingDepositRequest(requestId, controller), 0, "nor pending");
+        assertGt(grouped.maxDeposit(controller), 1, "the instant lane is open");
+
+        vm.prank(controller);
+        vm.expectRevert(IVaultErrors.ZeroAmount.selector);
+        grouped.deposit(1, receiver, controller);
+    }
+
+    /// @dev The redeem-side mirror: the second fill adds the slice's second share but no asset, which the request
+    ///      view reads as none. An operator's `redeem` is a claim only, and it reverts.
+    function testAClaimBetweenRedeemFillsLeavesNoSharesClaimable() public {
+        IAsyncVault grouped = IAsyncVault(address(_perPeriodVault()));
+        address other = makeAddr("other");
+
+        vm.prank(controller);
+        uint256 requestId = grouped.requestRedeem(2, controller, controller);
+        uint96 localId = uint96(requestId);
+        vm.prank(other);
+        grouped.requestRedeem(1_998, other, other);
+        vm.warp(block.timestamp + 1 days);
+        grouped.flushRequest(localId);
+
+        _fillRedeem(grouped, localId, 1_000, 1_000);
+        grouped.foldRequest(localId, controller);
+        vm.prank(controller);
+        assertEq(grouped.withdraw(1, receiver, controller), 1, "the first fill's asset is claimed");
+
+        // The slice is now 2 shares and 1 asset, so the fold credits 1 share and no asset.
+        _fillRedeem(grouped, localId, 1_000, 998);
+        grouped.foldRequest(localId, controller);
+
+        assertEq(grouped.claimableRedeemRequest(0, controller), 0, "a share with no asset is not claimable");
+        assertEq(grouped.claimableWithdraw(controller), 0, "nor is any asset");
+        assertEq(grouped.pendingRedeemRequest(requestId, controller), 0, "nor pending");
+
+        address operator = makeAddr("operator");
+        vm.prank(controller);
+        grouped.setOperator(operator, true);
+        vm.prank(operator);
+        vm.expectRevert(IVaultErrors.ZeroAmount.selector);
+        grouped.redeem(1, receiver, controller);
+    }
+
+    function _fillDeposit(IAsyncVault grouped, uint96 localId, uint128 assets, uint128 shares) internal {
+        vm.startPrank(router);
+        IVaultDepositCallbacks(address(grouped)).approveDeposits(localId, assets);
+        IVaultDepositCallbacks(address(grouped)).issueShares(localId, shares);
+        IVaultDepositCallbacks(address(grouped)).fulfillDepositRequest(localId, assets, shares);
+        vm.stopPrank();
+    }
+
+    /// @dev `shares` redeemed for `assets`.
+    function _fillRedeem(IAsyncVault grouped, uint96 localId, uint128 shares, uint128 assets) internal {
+        vm.startPrank(router);
+        IVaultRedeemCallbacks(address(grouped)).revokeShares(localId, assets, shares);
+        IVaultRedeemCallbacks(address(grouped)).fulfillRedeemRequest(localId, assets, shares);
+        vm.stopPrank();
+    }
+
+    //----------------------------------------------------------------------------------------------
+    // A refund outside the horizon
+    //----------------------------------------------------------------------------------------------
+
+    /// @dev A deposit window cancelled after the controller's next request moved it out of the horizon is not
+    ///      folded by a claim: until `foldRequest` runs, the redeem lane is instant. Once folded, the refund is
+    ///      claimable and `withdraw` claims it with no shares burnt.
+    function testARefundOutsideTheHorizonIsClaimedOnceFolded() public {
+        share.setBalance(controller, 1_000_000e18);
+        IAsyncVault grouped = IAsyncVault(address(_perPeriodVault()));
+        uint96 first = _evictedWindow(grouped, true);
+
+        vm.prank(router);
+        IVaultDepositCallbacks(address(grouped)).cancelDeposit(first, 10_000e6, 10_000e6);
+        assertEq(grouped.claimableRedeemRequest(0, controller), 0, "not on the ledger before the fold");
+        assertGt(grouped.maxWithdraw(controller), 0, "the lane is instant until the fold");
+
+        grouped.foldRequest(first, controller);
+        assertEq(grouped.maxWithdraw(controller), 10_000e6, "the folded refund");
+        vm.expectEmit(address(grouped));
+        emit IVaultEvents.Claimed(controller, controller, controller, false, 10_000e6, 0, 10_000e6);
+        vm.prank(controller);
+        assertEq(grouped.withdraw(10_000e6, controller), 0, "claimed, no shares burnt");
+    }
+
+    /// @dev Two windows of the controller's on one side, a day apart: the second request moves the first out of a
+    ///      horizon of one, sent to the hub.
+    function _evictedWindow(IAsyncVault grouped, bool isDeposit) internal returns (uint96 first) {
+        vm.prank(controller);
+        first = uint96(
+            isDeposit
+                ? grouped.requestDeposit(10_000e6, controller, controller)
+                : grouped.requestRedeem(10_000e18, controller, controller)
+        );
+        vm.warp(block.timestamp + 1 days);
+
+        vm.expectEmit(address(grouped));
+        emit IVaultEvents.OutsideHorizon(_requestIdOf(grouped, first), controller, isDeposit);
+        vm.prank(controller);
+        isDeposit
+            ? grouped.requestDeposit(10e6, controller, controller)
+            : grouped.requestRedeem(10e18, controller, controller);
+    }
+
+    /// @dev A deposit request worth less than one share unit reads as one share to the hook, never zero, so a
+    ///      hook limiting the position cannot be passed by requests too small to count.
+    function testADustDepositRequestReadsAsAShareToTheHook() public {
+        // One asset unit is worth a tenth of a share unit
+        _prices(ONE, D18.wrap(1e31));
+        VaultAction memory action =
+            VaultAction(VaultActionKind.DepositRequest, controller, controller, controller, 1, 1);
+        vm.expectCall(
+            actionHook,
+            abi.encodeWithSelector(IRoleHook.onRoles.selector, address(share), RoleCheckLib.roleChecks(action))
+        );
+        _requestDeposit(1);
     }
 
     //----------------------------------------------------------------------------------------------
@@ -1503,6 +1787,58 @@ contract VaultGuardsTest is Test {
         assertEq(assets, 200e6, "a claimant is quoted the fill price");
         assertEq(v.previewWithdraw(200e6), 400e18, "and so is the exact-assets quote");
         assertEq(v.redeem(400e18, receiver), assets, "the preview is the claim");
+        vm.stopPrank();
+    }
+
+    /// @dev While the escrow's reservations exceed its holding, `Escrow.withdraw` refuses every payout from it, so the
+    ///      redeem claims report nothing rather than a claim that reverts (ERC-4626: a disabled withdrawal is a zero
+    ///      `max*`). They come back once the holding covers the reservations again.
+    function testRedeemClaimsReadAsNothingWhileTheEscrowIsOverReserved() public {
+        _settleDeposit(1_000e6, 1_000e18);
+        vm.prank(controller);
+        v.deposit(1_000e6, controller, controller);
+        _settleRedeem(1_000e18, 500e6);
+        assertEq(v.maxRedeem(controller), 1_000e18, "claimable while the holding covers the reservations");
+
+        vm.mockCall(
+            escrow, abi.encodeWithSelector(IEscrow.holding.selector), abi.encode(uint128(500e6), uint128(501e6))
+        );
+        assertEq(v.maxRedeem(controller), 0, "maxRedeem while over-reserved");
+        assertEq(v.maxWithdraw(controller), 0, "maxWithdraw while over-reserved");
+        assertEq(v.withdrawCapacity(controller), 0, "withdrawCapacity while over-reserved");
+        assertEq(v.claimableRedeemRequest(0, controller), 1_000e18, "the claim itself is untouched");
+
+        vm.mockCall(
+            escrow, abi.encodeWithSelector(IEscrow.holding.selector), abi.encode(uint128(501e6), uint128(501e6))
+        );
+        assertEq(v.maxWithdraw(controller), 500e6, "back once the holding covers the reservations");
+    }
+
+    /// @dev A fully-async vault quotes no one, a claimant included: ERC-7540 has its previews revert for every caller,
+    ///      so they do not vary by caller, and the claim reads from `max*` instead.
+    function testAFullyAsyncVaultQuotesNoClaimant() public {
+        vault = _vaultWith(address(requestPolicy), address(0));
+        v = IAsyncVault(address(vault));
+        vm.prank(controller);
+        asset.approve(address(vault), type(uint256).max);
+
+        _settleDeposit(1_000e6, 1_000e18);
+        assertEq(v.maxDeposit(controller), 1_000e6, "the deposit claim is readable");
+        vm.startPrank(controller);
+        vm.expectRevert(IVaultErrors.ExceedsDepositLimits.selector);
+        v.previewDeposit(500e6);
+        vm.expectRevert(IVaultErrors.ExceedsDepositLimits.selector);
+        v.previewMint(500e18);
+        v.deposit(1_000e6, controller, controller);
+        vm.stopPrank();
+
+        _settleRedeem(1_000e18, 500e6);
+        assertEq(v.maxRedeem(controller), 1_000e18, "the redeem claim is readable");
+        vm.startPrank(controller);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        v.previewRedeem(400e18);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        v.previewWithdraw(200e6);
         vm.stopPrank();
     }
 

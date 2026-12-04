@@ -9,6 +9,10 @@ import {IManagerCallFromHub} from "../../../core/utils/interfaces/IManagerCall.s
 ///         Capacity is expressed in asset terms; 0 blocks the operation. Deposit capacity is
 ///         keyed by the receiver of the shares and redeem capacity by the owner of the burnt
 ///         shares, matching the ERC-4626 maxDeposit(receiver)/maxRedeem(owner) semantics.
+///         Every pool exiting into an underlying through the shared `VaultLiquidityRoute` redeems there
+///         as that one owner, so a per-owner limit on the underlying is one limit for all of them: one
+///         pool's exit can spend what the others rely on. Such an underlying keys on something other
+///         than the owner, or is not routed to.
 ///         A pool running both lanes should quote a non-zero round-trip spread: the instant lane
 ///         trades at the notified price, so without one a price jump is a free trade (SPECIFICATION.md).
 interface IInstantPolicy {
@@ -32,17 +36,23 @@ interface IInstantPolicy {
     /// @return feeAssets Entry fee taken before conversion. A negative fee is a rebate the vault pulls from
     ///         `feeRecipient` (which must have approved the vault) into the conversion
     /// @return feeRecipient Fee destination, or fee source when feeAssets is negative. With a zero recipient a
-    ///         positive fee is retained: escrowed but backing no shares, so it accrues to the existing holders. A
-    ///         rebate needs a nonzero recipient
+    ///         positive fee is retained: escrowed but backing no shares, so it accrues to every holder, the new
+    ///         shares included. A rebate needs a nonzero recipient
     function quoteInstantDeposit(address vault, address sender, address receiver, uint128 assets, bool exactOut)
         external
         view
         returns (int128 feeAssets, address feeRecipient);
 
     /// @notice The fee on an instant redemption, which the vault both previews and charges.
-    /// @dev    Same conventions as `quoteInstantDeposit`; the trade then calls `onInstantRedeem`.
+    /// @dev    Same conventions as `quoteInstantDeposit`; the trade then calls `onInstantRedeem`. The redeem capacity
+    ///         counts a retained fee as cash that stays in the escrow, quoting with the owner as receiver, so whether
+    ///         the fee is retained should not depend on the receiver: a trade whose fee then leaves needs that cash
+    ///         from the escrow or the route, and reverts without it. The capacity also checks the cash a retained fee
+    ///         lets out at one gross only, so the payout, the gross less the fee retained, must never fall as the gross
+    ///         rises: a fee that starts at a threshold (a flat fee from some size, a higher tier) admits a smaller
+    ///         exit under the capacity that pays out more cash than the escrow and route hold, and it reverts.
     /// @param  vault The vault asking
-    /// @param  sender The vault caller owning the burnt shares
+    /// @param  sender The owner of the burnt shares: the vault caller, or the owner an allowance exit trades for
     /// @param  receiver The recipient of the asset payout
     /// @param  assets The gross value of the shares burnt, or with `exactOut` the payout
     /// @param  exactOut Whether `assets` is the payout, grossed up so the spread is at least the configured rate
@@ -56,12 +66,21 @@ interface IInstantPolicy {
         view
         returns (int128 feeAssets, address feeRecipient);
 
-    /// @notice Instant deposit gating, called on the trade after its fee is quoted, with the same arguments. Reverts
-    ///         to block. A policy may record the trade here (volume, timestamps); the fee is not asked again.
+    /// @notice Instant deposit gating, called once on the trade after its fee is quoted and its gross checked against
+    ///         `maxInstantDeposit`, with the quote's arguments. Reverts to block. A policy may record the trade here
+    ///         (volume, timestamps); neither the fee nor the capacity is asked again. On `exactOut` (`mint`) `assets`
+    ///         is the net, the shares' backing, not the gross the capacity was checked on, so a policy tracking
+    ///         volume grosses it up with its own quote, taken before it records anything that quote reads. The hook
+    ///         must not move the escrow's assets. Anyone can call it, so a policy recording against `vault` checks
+    ///         that `msg.sender` is that vault and keys its state by `vault`.
     function onInstantDeposit(address vault, address sender, address receiver, uint128 assets, bool exactOut) external;
 
-    /// @notice Instant redeem gating, called on the trade after its fee is quoted, with the same arguments. Reverts to
-    ///         block. The sender keys the redeem capacity.
+    /// @notice Instant redeem gating, called once on the trade after its fee is quoted and its gross checked against
+    ///         `maxInstantRedeem`, with the quote's arguments. Reverts to block. The sender keys the redeem capacity.
+    ///         On `exactOut` (`withdraw`) `assets` is the net, the payout, not the gross the capacity was checked on,
+    ///         so a policy tracking volume grosses it up with its own quote, taken before it records anything that
+    ///         quote reads. The hook must not move the escrow's assets. Anyone can call it, so a policy recording
+    ///         against `vault` checks that `msg.sender` is that vault and keys its state by `vault`.
     function onInstantRedeem(address vault, address sender, address receiver, uint128 assets, bool exactOut) external;
 
     /// @notice Whether `owner` may fund a position credited to `controller` when the caller does not act for the
@@ -75,8 +94,10 @@ interface IInstantPolicy {
 ///         redemptions, optional basis-point fees, and an optional allowlist per lane, configured
 ///         per vault by the pool manager through the Envoy.
 /// @dev    Redemptions have no volume cap: the escrow's available balance bounds them. A gated lane
-///         allowlists who may *call* it (e.g. a front-door router), so the capacity views, which are
-///         keyed by receiver, stay caller-agnostic. Who may *hold* shares is the transfer hook's job.
+///         allowlists its `sender`: on deposit the caller paying the assets, on redeem the account whose
+///         shares exit, which is the caller or the owner an allowance spender redeems for. A front-door
+///         router gating the redeem lane holds the shares it redeems rather than spending its users'
+///         allowance. Who may *hold* shares is the transfer hook's job.
 interface IReserveInstantPolicy is IInstantPolicy, IManagerCallFromHub {
     /// @notice Only the Envoy may configure the policy.
     error NotEnvoy();
@@ -87,7 +108,7 @@ interface IReserveInstantPolicy is IInstantPolicy, IManagerCallFromHub {
     /// @notice A fee is not below 10_000 basis points.
     error InvalidFees();
 
-    /// @notice The vault's instant redeem lane is gated and the caller is not allowed on it.
+    /// @notice The vault's instant redeem lane is gated and the owner of the redeemed shares is not allowed on it.
     error NotRedeemer();
 
     /// @notice The vault's instant deposit lane is gated and the caller is not allowed on it.
@@ -106,7 +127,7 @@ interface IReserveInstantPolicy is IInstantPolicy, IManagerCallFromHub {
         Terms,
         /// @dev Who may call the instant deposit lane of a gated vault.
         Depositor,
-        /// @dev Who may call the instant redeem lane of a gated vault.
+        /// @dev Whose shares may exit through the instant redeem lane of a gated vault.
         Redeemer,
         /// @dev Who may fund a position credited to a controller the caller does not act for.
         Sponsor
@@ -115,7 +136,7 @@ interface IReserveInstantPolicy is IInstantPolicy, IManagerCallFromHub {
     /// @notice Per-vault instant configuration.
     /// @dev Field order is load-bearing: the fee entrypoints read slot 0, `maxInstantDeposit` slot 1.
     struct Config {
-        /// @dev Zero retains the fees in the escrow for the existing holders instead of paying them out.
+        /// @dev Zero retains the fees in the escrow, where they accrue to the holders, instead of paying them out.
         address feeRecipient;
         /// @dev Fee on an instant deposit, in basis points of the gross; strictly below 10_000.
         uint16 depositFeeBps;
@@ -125,7 +146,7 @@ interface IReserveInstantPolicy is IInstantPolicy, IManagerCallFromHub {
         bool redeemEnabled;
         /// @dev Whether only allowlisted callers may use the instant deposit lane.
         bool gatedDeposit;
-        /// @dev Whether only allowlisted callers may use the instant redeem lane.
+        /// @dev Whether only allowlisted owners may redeem through the instant redeem lane.
         bool gatedRedeem;
         /// @dev Instant deposits are capped at this less the escrow's available balance; zero closes them.
         uint128 maxReserve;
@@ -224,12 +245,14 @@ interface ISettlementObserver {
 /// @dev    `available` is advisory: overstating it makes the redemption revert inside `provide`.
 ///         The cost of provided liquidity is priced as an exit fee in the instant policy.
 interface ILiquidityRoute {
-    /// @notice Transfer `assets` to the vault, which forwards them into its escrow and accounts
-    ///         them. All-or-nothing: reverts when the full amount cannot be provided.
+    /// @notice Transfer `assets` to the vault, which forwards them into its escrow, and book them there.
+    ///         All-or-nothing: reverts when the full amount cannot be provided.
     /// @dev    Paid to the vault, not the shared escrow, so delivery is measured on a balance only the
-    ///         vault moves. The vault books `assets` in the escrow before calling this, so the pool's balance
-    ///         sheet already shows the cash while the route runs; a route that books a debt for the draw should
-    ///         book it before it calls code it does not control, so a sync from there sees both or neither.
+    ///         vault moves. The route books the cash (`noteDeposit` into the vault's share class) with whatever it
+    ///         releases or owes for it, before it calls code it does not control, so a sync from there sees the
+    ///         pool at its value before the draw; unbooked, the escrow refuses the payout. It must therefore be a
+    ///         spoke manager of the vault's pool. The vault asks the share token's hook about the exit only after it
+    ///         returns.
     function provide(address vault, uint128 assets) external;
 
     /// @notice Offer `assets` that have just entered the escrow to be routed into the venue.

@@ -483,8 +483,17 @@ contract IndexerReplayReachability is FoundryHarness {
             uint256(l.maxWithdraw) + l.refundAssets,
             "claimableWithdraw != the replayed ledger"
         );
-        assertEq(v.claimableDepositRequest(0, controller), l.depositAssets, "claimable deposit assets != the replay's");
-        assertEq(v.claimableRedeemRequest(0, controller), l.redeemShares, "claimable redeem shares != the replay's");
+        // The request views read the other unit as none while the ledger holds none of its own unit.
+        assertEq(
+            v.claimableDepositRequest(0, controller),
+            l.maxMint == 0 ? 0 : l.depositAssets,
+            "claimable deposit assets != the replay's"
+        );
+        assertEq(
+            v.claimableRedeemRequest(0, controller),
+            l.maxWithdraw == 0 ? 0 : l.redeemShares,
+            "claimable redeem shares != the replay's"
+        );
     }
 
     function _comparePendingTotals(address vault, address controller, uint256[] memory ids) internal view {

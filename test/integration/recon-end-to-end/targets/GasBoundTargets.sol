@@ -168,6 +168,8 @@ abstract contract GasBoundTargets is GapTargets, ExitTargets {
                 address(vaultRouter),
                 abi.encodeCall(vaultRouter.callback, (poolA, scA, usdcId, payload))
             );
+            ghost_settlements++;
+            _noteStanding(Req(LONG_VAULT, requestId.raw(), isDeposit));
         }
     }
 

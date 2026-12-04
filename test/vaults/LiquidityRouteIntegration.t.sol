@@ -37,8 +37,8 @@ import {
 
 import "forge-std/Test.sol";
 
-import {IRoleHook} from "../../src/token/interfaces/IRoleHook.sol";
 import {IShareToken} from "../../src/token/interfaces/IShareToken.sol";
+import {IRoleHook, Role, RoleCheck} from "../../src/token/interfaces/IRoleHook.sol";
 
 /// @dev A liquidity route wired into a live vault, recording what the vault offers it in each
 ///      direction: `provide` on the redeem side (liquidity pulled in to cover an exit), `forward` on
@@ -177,6 +177,64 @@ contract SiblingDepositingRoute is ILiquidityRoute {
 
     function available(address) external pure returns (uint128) {
         return type(uint128).max;
+    }
+}
+
+/// @dev Delivers what it is asked for after moving shares out of the holder's position, as another pool's code the
+///      draw runs can through an allowance the holder gave.
+contract PositionMovingRoute is ILiquidityRoute {
+    MockERC20 internal immutable _asset;
+    MockShareToken internal immutable _share;
+    address internal immutable _holder;
+    uint256 internal immutable _left;
+
+    constructor(MockERC20 asset_, MockShareToken share_, address holder_, uint256 left_) {
+        (_asset, _share, _holder, _left) = (asset_, share_, holder_, left_);
+    }
+
+    function provide(address vault, uint128 assets) external {
+        _share.setBalance(_holder, _left);
+        _asset.mint(vault, assets);
+    }
+
+    function forward(address, uint128) external {}
+
+    function available(address) external pure returns (uint128) {
+        return type(uint128).max;
+    }
+}
+
+/// @dev A share hook refusing an exit that leaves its holder below a floor, read from the holder's balance.
+contract PositionFloorHook {
+    error BelowFloor();
+
+    MockShareToken internal immutable _share;
+    uint256 internal immutable _floor;
+
+    constructor(MockShareToken share_, uint256 floor_) {
+        (_share, _floor) = (share_, floor_);
+    }
+
+    function _ok(RoleCheck[] calldata checks) internal view returns (bool) {
+        for (uint256 i; i < checks.length; i++) {
+            if (checks[i].role != Role.Exit) continue;
+            uint256 held = _share.balanceOf(checks[i].to);
+            if (checks[i].shares > held || held - checks[i].shares < _floor) return false;
+        }
+        return true;
+    }
+
+    function onRoles(address, RoleCheck[] calldata checks) external view returns (bytes4) {
+        require(_ok(checks), BelowFloor());
+        return IRoleHook.onRoles.selector;
+    }
+
+    function checkRoles(address, RoleCheck[] calldata checks) external view returns (bool) {
+        return _ok(checks);
+    }
+
+    function maxAllowed(address, RoleCheck[] calldata) external pure returns (uint256, uint256) {
+        return (type(uint256).max, type(uint256).max);
     }
 }
 
@@ -389,52 +447,36 @@ contract LiquidityRouteIntegrationTest is Test {
         assertEq(route.lastForward(), 0, "a redeem offers nothing out");
     }
 
-    /// @dev The cash is booked before the route runs. A route may release the pool's holdings and then call code it does
-    ///      not control, and a permissionless sync from there must not see the pool without both the holding and the
-    ///      cash.
-    function testTheDrawIsBookedBeforeTheRouteRuns() public {
+    /// @dev The route books the cash, beside what it releases or owes for it, so the vault books none of it: a vault
+    ///      booking the whole draw ahead of the route would have a sync from inside the route count the cash beside
+    ///      holdings the route has yet to release.
+    function testTheVaultLeavesBookingTheDrawToTheRoute() public {
         vm.mockCall(spoke, abi.encodeWithSelector(ISpoke.availableBalanceOf.selector), abi.encode(uint128(100e6)));
         route.setAvailable(1_000_000e6);
-
-        // Whichever of the two runs first is the revert the exit surfaces.
-        vm.mockCallRevert(
-            spoke, abi.encodeCall(ISpoke.noteDeposit, (POOL, SC, address(asset), 0, 900e6)), bytes("booked")
-        );
-        vm.mockCallRevert(address(route), abi.encodeWithSelector(ILiquidityRoute.provide.selector), bytes("route ran"));
-
-        vm.prank(controller);
-        vm.expectRevert(bytes("booked"));
-        v.redeem(1_000e18, receiver);
-    }
-
-    /// @dev A manager may reserve past the escrow's total, ahead of arrival. What the route brings in meets that first,
-    ///      so the capacity it adds is net of it, and the draw covers it: 100 held against 300 reserved leaves 200 to
-    ///      cover, so a route offering 500 adds 300, and paying out 300 draws 500.
-    function testRouteLiquidityIsNetOfWhatIsReservedBeyondTheEscrow() public {
-        vm.mockCall(escrow, abi.encodeWithSelector(AmpleEscrow.holding.selector), abi.encode(100e6, 300e6));
-        vm.mockCall(spoke, abi.encodeWithSelector(ISpoke.availableBalanceOf.selector), abi.encode(uint128(0)));
-        route.setAvailable(500e6);
         route.setDelivery(asset, address(vault), 0);
 
-        assertEq(v.withdrawCapacity(controller), 300e6, "the route adds what it offers less the over-reservation");
+        vm.expectCall(spoke, abi.encodeWithSelector(ISpoke.noteDeposit.selector), 0);
+        vm.prank(controller);
+        v.redeem(1_000e18, receiver);
+        assertEq(route.lastProvide(), 900e6, "the shortfall was drawn");
+    }
+
+    /// @dev The escrow can be reserved past its total, and what a route draws in meets that first. An exit through the
+    ///      route would have to draw the over-reservation too, so a one-share exit could make the pool sell its
+    ///      positions to cover a payout its escrow already holds: the route adds nothing until the reservations are
+    ///      covered, however much it offers.
+    function testAnOverReservedEscrowGetsNothingFromTheRoute(uint128 offered) public {
+        vm.mockCall(escrow, abi.encodeWithSelector(AmpleEscrow.holding.selector), abi.encode(100e6, 300e6));
+        vm.mockCall(spoke, abi.encodeWithSelector(ISpoke.availableBalanceOf.selector), abi.encode(uint128(0)));
+        route.setAvailable(offered);
+        route.setDelivery(asset, address(vault), 0);
+
+        assertEq(v.withdrawCapacity(controller), 0, "the route adds nothing while over-reserved");
+        assertEq(v.maxRedeem(controller), 0, "and the lane reports none");
 
         vm.prank(controller);
         vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
-        v.redeem(301e18, receiver);
-
-        vm.prank(controller);
-        v.redeem(300e18, receiver);
-        assertEq(route.lastProvide(), 500e6, "the draw covers the payout and the over-reservation");
-    }
-
-    /// @dev When the route offers no more than the over-reservation, it adds nothing, and the lane reports none
-    ///      rather than a capacity the reservation would absorb.
-    function testARouteThatOffersNoMoreThanTheOverReservationAddsNothing() public {
-        vm.mockCall(escrow, abi.encodeWithSelector(AmpleEscrow.holding.selector), abi.encode(100e6, 300e6));
-        vm.mockCall(spoke, abi.encodeWithSelector(ISpoke.availableBalanceOf.selector), abi.encode(uint128(0)));
-        route.setAvailable(200e6);
-
-        assertEq(v.withdrawCapacity(controller), 0, "all of it would be absorbed by the reservation");
+        v.redeem(1e18, receiver);
     }
 
     /// @dev The shortfall is noted into the holding as deposited, so it has to have arrived: a route
@@ -501,8 +543,8 @@ contract LiquidityRouteIntegrationTest is Test {
         assertEq(route.lastProvide(), 800e6, "the route covers the payout less the escrow balance");
     }
 
-    /// @dev The route is the pool's choice, so a quote that reverts takes the instant redeem views and
-    ///      exits down with it whenever the policy cap exceeds the escrow.
+    /// @dev The route is the pool's choice, so a quote that reverts takes the instant redeem views down with it
+    ///      whenever the policy cap exceeds the escrow, and the exits the escrow alone does not pay.
     function testARevertingRouteQuoteBlocksTheRedeemLane() public {
         Vault guarded = _vaultWithRoute(address(new RevertingQuoteRoute()));
         vm.mockCall(spoke, abi.encodeWithSelector(ISpoke.availableBalanceOf.selector), abi.encode(uint128(5_000e6)));
@@ -512,7 +554,34 @@ contract LiquidityRouteIntegrationTest is Test {
 
         vm.prank(controller);
         vm.expectRevert("quote down");
+        IAsyncVault(address(guarded)).redeem(6_000e18, receiver);
+
+        vm.prank(controller);
         IAsyncVault(address(guarded)).redeem(1_000e18, receiver);
+    }
+
+    function testAnExitTheEscrowPaysDoesNotAskTheRoute(uint128 assets) public {
+        assets = uint128(bound(assets, 1, 5_000e6));
+        vm.mockCall(spoke, abi.encodeWithSelector(ISpoke.availableBalanceOf.selector), abi.encode(uint128(5_000e6)));
+        route.setAvailable(1_000_000e6);
+
+        vm.expectCall(address(route), abi.encodeCall(ILiquidityRoute.available, (address(v))), 0);
+        vm.prank(controller);
+        v.redeem(uint256(assets) * 1e12, receiver);
+        vm.prank(controller);
+        v.withdraw(assets, receiver, controller);
+    }
+
+    function testAnExitBeyondTheEscrowAsksTheRoute() public {
+        vm.mockCall(spoke, abi.encodeWithSelector(ISpoke.availableBalanceOf.selector), abi.encode(uint128(5_000e6)));
+        route.setAvailable(1_000_000e6);
+        route.setDelivery(asset, address(vault), 0);
+
+        vm.expectCall(address(route), abi.encodeCall(ILiquidityRoute.available, (address(v))), 2);
+        vm.prank(controller);
+        v.redeem(5_001e18, receiver);
+        vm.prank(controller);
+        v.withdraw(5_001e6, receiver, controller);
     }
 
     /// @dev The route is asked only for liquidity beyond the escrow's: under a policy cap the escrow
@@ -568,6 +637,27 @@ contract LiquidityRouteIntegrationTest is Test {
         vm.prank(controller);
         vm.expectRevert(IVaultErrors.InsufficientLiquidity.selector);
         IAsyncVault(address(drawing)).redeem(1_000e18, receiver);
+    }
+
+    /// @dev The route can run another pool's code, which can move the holder's shares. The hook is asked after the
+    ///      draw, so it sees the position the burn takes from: 10 shares under a 5-share floor admit an exit of 5, but
+    ///      not once 5 have moved out during the draw.
+    function testTheExitIsCheckedAfterTheRouteDraw() public {
+        address holder = makeAddr("holder");
+        share.setBalance(holder, 10e18);
+        share.setHook(address(new PositionFloorHook(share, 5e18)));
+        IAsyncVault drawing =
+            IAsyncVault(address(_vaultWithRoute(address(new PositionMovingRoute(asset, share, holder, 5e18)))));
+        vm.mockCall(spoke, abi.encodeWithSelector(ISpoke.availableBalanceOf.selector), abi.encode(uint128(0)));
+
+        vm.prank(holder);
+        vm.expectRevert(PositionFloorHook.BelowFloor.selector);
+        drawing.redeem(5e18, receiver);
+
+        IAsyncVault still =
+            IAsyncVault(address(_vaultWithRoute(address(new PositionMovingRoute(asset, share, holder, 10e18)))));
+        vm.prank(holder);
+        assertEq(still.redeem(5e18, receiver), 5e6, "with the position left whole, the exit pays");
     }
 
     function _vaultWithRoute(address route_) internal returns (Vault) {

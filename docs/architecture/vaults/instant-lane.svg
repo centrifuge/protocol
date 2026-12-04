@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1210" width="1440" height="1210" role="img" aria-labelledby="ttl dsc"><title id="ttl">The instant lane</title><desc id="dsc">How a call is routed to the instant lane or to a claim, and where the money goes in an instant deposit and an instant redeem: a fee to a recipient, a retained part that stays in the escrow for the existing holders.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1210" width="1440" height="1210" role="img" aria-labelledby="ttl dsc"><title id="ttl">The instant lane</title><desc id="dsc">How a call is routed to the instant lane or to a claim, and where the money goes in an instant deposit and an instant redeem: a fee to a recipient, a retained part that stays in the escrow and accrues to every holder.</desc>
 <defs><marker id="arrow" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M2,2 L11,6 L2,10" fill="none" stroke="#46536b" stroke-width="1.6"/></marker><marker id="arrow-p" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M2,2 L11,6 L2,10" fill="none" stroke="#7c5cd6" stroke-width="1.6"/></marker><pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="#f6f7f8"/><line x1="0" y1="0" x2="0" y2="8" stroke="#c9d0d9" stroke-width="3"/></pattern></defs>
 <rect x="0.5" y="0.5" width="1439" height="1209" rx="16" fill="#ffffff" stroke="#ececec"/>
 <text x="48" y="76" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="bold" fill="#17202a" text-anchor="start">The instant lane</text>
@@ -102,13 +102,13 @@
 <circle cx="1234" cy="680.0" r="5" fill="#2f3a45"/>
 <path d="M1225,695.0 Q1234,683.0 1243,695.0 Z" fill="#2f3a45"/>
 <text x="1264" y="681" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="normal" fill="#1f2a37" text-anchor="start">Holders</text>
-<text x="1264" y="703" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="normal" fill="#3d4753" text-anchor="start">already there: +10</text>
+<text x="1264" y="703" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="normal" fill="#3d4753" text-anchor="start">pro rata: +10</text>
 <path d="M900,630 H953" fill="none" stroke="#46536b" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow)"/>
 <path d="M1145,615 H1172 V570 H1198" fill="none" stroke="#46536b" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow)"/>
 <path d="M1145,645 H1172 V685 H1198" fill="none" stroke="#14a39a" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrow)"/>
 <rect x="1138.2" y="671" width="67.6" height="28" rx="14" fill="#f1f3f6" stroke="#ffffff" stroke-width="3" paint-order="stroke"/>
 <text x="1172" y="689.5" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2a37" text-anchor="middle">kept 10</text>
-<text x="60" y="748" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="normal" fill="#3d4753" text-anchor="start">shares = (paid - fee) / price either way. A retained fee reaches the escrow but backs no shares, so the holders already there own it.</text>
+<text x="60" y="748" font-family="Arial, Helvetica, sans-serif" font-size="13.5" font-weight="normal" fill="#3d4753" text-anchor="start">shares = (paid - fee) / price either way. A retained fee reaches the escrow but backs no shares, so every holder owns it, the new shares too.</text>
 <circle cx="62" cy="795" r="15" fill="#46536b"/>
 <text x="62" y="800" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="bold" fill="#ffffff" text-anchor="middle">3</text>
 <text x="88" y="802" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="bold" fill="#17202a" text-anchor="start">Instant redeem: shares worth 1000 are burned</text>

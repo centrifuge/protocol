@@ -106,6 +106,7 @@ contract CrossPoolIsolationTest is Test {
     function testLiquidityRouteRejectsAVaultThePoolDoesNotOwn() public {
         BasinLiquidityRoute source = new BasinLiquidityRoute(
             IGroveBasinLike(makeAddr("basin")),
+            makeAddr("liquidityProvider"),
             ISpoke(spoke),
             envoy,
             IAccountingToken(makeAddr("accountingToken")),

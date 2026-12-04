@@ -269,20 +269,21 @@ interface IVaultEvents {
     /// @notice The controller's position in `requestId` is outside its fold horizon, so a claim no longer folds it. In
     ///         a batch only `foldRequest(localId, controller)` credits what it settles from here; an unbatched bucket
     ///         (one with an `owner`) still folds as it settles, so a keeper can skip it, unless that fold was deferred for
-    ///         a ledger counter without room (`BucketLib.foldInto`). Emitted when the horizon has no room for a
-    ///         position the controller did not submit or fund (a sponsor's, or one transferred to it), and when
-    ///         the controller's own position evicts an older one the eviction's fold did not complete. A keeper tracks
-    ///         these pairs, folds each on its bucket's `BucketSettled`, and drops one on its `RequestFolded` with
-    ///         `completed`.
+    ///         a ledger counter without room (`BucketLib.foldInto`). A cancellation of it credits a refund to the
+    ///         other side only then, so until it is folded that side's 2-argument calls can trade instantly. Emitted
+    ///         when the horizon has no room for a position the controller did not submit or fund (a sponsor's, or one
+    ///         transferred to it), and when the controller's own position evicts an older one the eviction's fold did
+    ///         not complete. A keeper tracks these pairs, folds each on its bucket's `BucketSettled`, and drops one on
+    ///         its `RequestFolded` with `completed`.
     event OutsideHorizon(uint256 indexed requestId, address indexed controller, bool isDeposit);
 
     /// @notice A controller's contribution to a bucket was folded, whether or not the fold credited anything. The
     ///         amounts are the slice the fold settled since the last one: `assets` and `shares` as credited to
-    ///         the claimable ledger (zero when the slice floors to dust in the ledger's unit), `cancelledGross` as
-    ///         retired from the pending and `cancelledNet` as credited to the refund balance, which differ by the
-    ///         retained cancellation fee. `pending` is what the contribution still has outstanding, `completed`
-    ///         that it is spent and deleted, and `retired` that it was the bucket's sole owner, so the id can be
-    ///         reused. Beside it, the `*Claimable` events carry the credit.
+    ///         the claimable ledger (zero while the slice has nothing in the ledger's unit, which leaves it pending
+    ///         for a later fill), `cancelledGross` as retired from the pending and `cancelledNet` as credited to the
+    ///         refund balance, which differ by the retained cancellation fee. `pending` is what the contribution still
+    ///         has outstanding, `completed` that it is spent and deleted, and `retired` that it was the bucket's sole
+    ///         owner, so the id can be reused. Beside it, the `*Claimable` events carry the credit.
     event RequestFolded(
         uint256 indexed requestId,
         address indexed controller,
@@ -297,8 +298,8 @@ interface IVaultEvents {
     );
 
     /// @notice A pending position moved to a new controller, beside the standard ERC-8161 transfer event, which
-    ///         carries no amounts. `contributed` is the whole contribution that moved and `pending` the unsettled part
-    ///         of it at the transfer. The receiver's next fold reports what it gains in its `RequestFolded`.
+    ///         carries no amounts. `contributed` is the whole contribution that moved and `pending` what is still
+    ///         pending of it at the transfer: the unsettled part and any filled slice too small to credit yet. The receiver's next fold reports what it gains in its `RequestFolded`.
     event RequestTransferred(
         uint256 indexed requestId,
         address indexed from,
@@ -327,7 +328,9 @@ interface IVaultEvents {
 
     /// @notice A hub callback settled a bucket, as a fill or as a cancellation, with the amounts of the other
     ///         zero. Contributors' slices are pro-rata to their contributions, so an indexer can derive each
-    ///         one's claimable from this and the request events without waiting for a fold. A callback that settles
+    ///         one's claimable from this and the request events without waiting for a fold. A slice with none of
+    ///         the ledger's unit (shares on a deposit, assets on a redeem) is not claimable until a later fill
+    ///         gives it some, and stays pending until then. A callback that settles
     ///         nothing is accepted and emits it with all amounts zero.
     /// @dev    What a deposit's approval or cancellation released from the request's reservation, which a manager's
     ///         early unreserve can make less than the callback's amount, is the escrow's `DecreaseReserve` under the
@@ -343,11 +346,12 @@ interface IVaultEvents {
 
     /// @notice The pricing of an instant deposit or redemption, beside its ERC-4626 event: the fee
     ///         paid to (or rebate from) `feeRecipient`, the leg retained by the pool, and on a
-    ///         redemption what was asked of the liquidity route, which may deliver more: the shortfall, plus what a
-    ///         manager reserved beyond the escrow's total, which the draw meets first. `caller` is the account that
-    ///         traded, `shares` the shares minted or burnt, and the prices those the trade converted at.
+    ///         redemption what was asked of the liquidity route, the escrow's shortfall, which it may deliver more
+    ///         than. `trader` is the account that traded: the depositor, or the owner of the burnt shares, whom an
+    ///         allowance exit's caller (the `Withdraw` event's `sender`) is not. `shares` are the shares minted or
+    ///         burnt, and the prices those the trade converted at.
     event InstantFees(
-        address indexed caller,
+        address indexed trader,
         address indexed receiver,
         bool isDeposit,
         uint128 shares,
@@ -439,8 +443,8 @@ interface IVaultBase is IVault, IERC7540Operator, IVaultErrors, IVaultEvents {
 /// @notice The 2-argument claim entrypoints, in their own interface so `.selector` is unambiguous
 ///         beside IERC7575's 3-argument overloads.
 interface IVaultTwoArgClaims {
-    /// @notice 2-arg withdraw: async claim when the caller has something claimable or a redeem request pending,
-    ///         instant redemption otherwise.
+    /// @notice 2-arg withdraw: async claim when the caller has something claimable or a redeem request pending, or
+    ///         when the vault has no instant policy; instant redemption otherwise.
     function withdraw(uint256 assets, address receiver) external returns (uint256 shares);
 
     /// @notice 2-arg redeem: routes like {withdraw}.
@@ -450,16 +454,21 @@ interface IVaultTwoArgClaims {
 /// @notice The full vault ABI. The async and instant flows are described in `src/vaults/ARCHITECTURE.md`.
 /// @dev How the ERC-4626 surface reads on this vault:
 ///      - The 2-arg `deposit`/`mint`/`withdraw`/`redeem` claim asynchronously when the caller has something
-///        claimable or a request pending on that side, and settle instantly otherwise.
+///        claimable or a request pending on that side, and settle instantly otherwise; a vault with no instant
+///        policy claims on every call. A refund from a cancelled batch outside the fold horizon counts only once
+///        `foldRequest` folds it.
 ///      - The 3-arg `deposit`/`mint` only claim. The 3-arg `withdraw`/`redeem` route like the 2-arg ones when the
-///        caller is the owner, as ERC-4626 requires, and only claim for an operator: the instant path burns the
-///        caller's shares, so an operator acting for an idle controller can never reach it.
+///        caller is the owner, as ERC-4626 requires, and on a vault with a request policy only claim for an operator:
+///        an operator manages the owner's requests and claims, and never sells its shares instantly.
+///        On a vault with no request policy, which is plain ERC-4626, every 3-arg exit is instant and a caller other
+///        than the owner, an operator included, exits for the owner only on its share allowance, burning the owner's
+///        shares on the owner's capacity, fee and checks.
 ///      - `max*` report what is claimable, or the instant capacity when nothing is in flight; the
 ///        instant `maxWithdraw`/`maxRedeem` are also bounded by the owner's share balance.
 ///        `claimable*Request` report only what the hub fulfilled, with no hook gate, so they never revert.
-///      - `preview*` quote what the caller's own 2-arg call would do: the instant quote, or for a caller in async
-///        mode the claim's pro-rata. With no instant policy they revert for a caller with nothing to claim, but
-///        still quote a claimant, where ERC-7540 has a fully async vault revert them for every caller.
+///      - `preview*` revert for every caller with no instant policy, as ERC-7540 has a fully async vault do.
+///        With one, they quote what the caller's own 2-arg call would do: the instant quote, or for a caller in
+///        async mode the claim's pro-rata.
 ///      - `convertTo*` and `totalAssets` convert at the last hub prices; they are not previews.
 ///      - `supportsInterface` always claims ERC-7575, ERC-165 and the operator interface, and the
 ///        async ERC-7540 interfaces only when a request policy is set, so an instant-only vault does not

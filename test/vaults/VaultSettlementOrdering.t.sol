@@ -319,7 +319,8 @@ contract VaultSettlementOrderingTest is Test {
         IVaultRedeemCallbacks(address(v)).revokeShares(redeemId, 1_000e6, 1_000e18);
         IVaultRedeemCallbacks(address(v)).fulfillRedeemRequest(redeemId, 1_000e6, 1_000e18);
         vm.stopPrank();
-        assertEq(v.maxWithdraw(alice), 1_000e6, "the redemption settled first");
+        assertEq(v.claimableRedeemRequest(0, alice), 1_000e18, "the redemption settled first");
+        assertEq(v.maxWithdraw(alice), 0, "but its claim waits while the reservations exceed the holding");
 
         vm.startPrank(address(manager));
         IVaultDepositCallbacks(address(v)).approveDeposits(depositId, 1_000e6);
@@ -327,6 +328,7 @@ contract VaultSettlementOrderingTest is Test {
         IVaultDepositCallbacks(address(v)).fulfillDepositRequest(depositId, 1_000e6, 1_000e18);
         vm.stopPrank();
 
+        assertEq(v.maxWithdraw(alice), 1_000e6, "claimable once the deposit's cash is the holding's");
         vm.prank(alice);
         v.withdraw(1_000e6, alice, alice);
         assertEq(spoke.total(), 0, "paid out of the deposit's cash");

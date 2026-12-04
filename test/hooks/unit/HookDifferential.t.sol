@@ -137,7 +137,9 @@ contract HookDifferentialTest is Test {
     //----------------------------------------------------------------------------------------------
 
     /// @dev The zero address cannot be frozen in a deployment, and a burn or fulfillment never asks about it as the
-    ///      receiver, so that case carries no hook data.
+    ///      receiver, so that case carries no hook data. The one deliberate change: the token's own vault handing
+    ///      revoked shares to the spoke is part of the fulfillment, decided on the vault, which no freeze binds, where
+    ///      the legacy hooks asked the spoke to take a transfer, which it does in a deployment as an endorsed contract.
     function _sameTransfer(address from, address to, HookData memory d) internal {
         if (to == address(0)) d.to = bytes16(0);
 
@@ -146,7 +148,8 @@ contract HookDifferentialTest is Test {
             bool now_ = current[i].checkERC20Transfer(from, to, 1, d);
             vm.prank(address(share));
             bool then_ = legacy[i].checkERC20Transfer(from, to, 1, d);
-            assertEq(now_, then_, string.concat("transfer differs in flavor ", vm.toString(i)));
+            if (from == ownVault && to == spoke) assertTrue(now_, "the revocation's hand-over to the spoke");
+            else assertEq(now_, then_, string.concat("transfer differs in flavor ", vm.toString(i)));
         }
     }
 
@@ -180,14 +183,18 @@ contract HookDifferentialTest is Test {
         return bytes16(uint128(1));
     }
 
-    /// @dev The single classification reads off the same endpoints the legacy classifiers did, in their order.
+    /// @dev The single classification reads off the same endpoints the legacy classifiers did, in their order. The
+    ///      legacy hooks had no kind for the issuance into an escrow and checked it as a transfer; it is a `Mint` now,
+    ///      and the transfer differential shows both decide it alike under every flavor.
     function testLegMatchesLegacyClassifiers(uint8 fromSel, uint8 toSel) public view {
         address from = _role(fromSel);
         address to = _role(toSel);
         LegacyShareTokenHook old = legacy[0];
-        IShareTokenHook.Kind got = current[0].leg(from, to);
+        IShareTokenHook.Kind got = current[0].leg(address(share), from, to);
 
-        if (old.isIssuance(from, to)) {
+        if (from == ownVault && to == spoke) {
+            assertTrue(got == IShareTokenHook.Kind.Fulfill, "the revocation's hand-over to the spoke");
+        } else if (old.isIssuance(from, to)) {
             assertTrue(got == IShareTokenHook.Kind.Mint, "issuance");
         } else if (old.isDepositClaim(from, to)) {
             assertTrue(got == IShareTokenHook.Kind.Release, "claim");
@@ -195,6 +202,8 @@ contract HookDifferentialTest is Test {
             assertTrue(got == IShareTokenHook.Kind.Fulfill, "fulfill");
         } else if (old.isRedeemClaimOrRevocation(from, to)) {
             assertTrue(got == IShareTokenHook.Kind.Burn, "burn");
+        } else if (from == address(0) && old.isEscrow(to)) {
+            assertTrue(got == IShareTokenHook.Kind.Mint, "issuance into an escrow");
         } else {
             assertTrue(got == IShareTokenHook.Kind.Transfer, "transfer");
         }

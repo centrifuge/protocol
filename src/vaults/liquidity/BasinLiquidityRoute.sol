@@ -23,22 +23,30 @@ import {ILiquidityRoute} from "../policies/interfaces/IVaultPlugins.sol";
 /// @notice Backs instant redemptions with Grove Basin liquidity: the vault draws its escrow shortfall
 ///         from the basin, recording a receivable the pool later `repay`s. The receivable is bounded
 ///         by both the pool's `limit` and the liquidity provider's `credit`, and is held in the pool's
-///         escrow as liability accounting tokens, so the draw reaches the hub with its debt.
+///         escrow as liability accounting tokens, so the draw reaches the hub with its debt. One route per
+///         basin and liquidity provider, so a route's basin position is one provider's alone.
 contract BasinLiquidityRoute is Recoverable, IBasinLiquidityRoute {
     using MathLib for uint256;
 
     ISpoke public immutable spoke;
     address public immutable envoy;
     IGroveBasinLike public immutable basin;
+    address public immutable liquidityProvider;
     ISpokeRegistry public immutable spokeRegistry;
     IAccountingToken public immutable accountingToken;
 
     mapping(address vault => CreditLine) internal _lines;
 
-    constructor(IGroveBasinLike basin_, ISpoke spoke_, address envoy_, IAccountingToken accountingToken_, address root_)
-        Auth(root_)
-    {
+    constructor(
+        IGroveBasinLike basin_,
+        address liquidityProvider_,
+        ISpoke spoke_,
+        address envoy_,
+        IAccountingToken accountingToken_,
+        address root_
+    ) Auth(root_) {
         basin = basin_;
+        liquidityProvider = liquidityProvider_;
         spoke = spoke_;
         envoy = envoy_;
         spokeRegistry = spoke_.spokeRegistry();
@@ -69,10 +77,18 @@ contract BasinLiquidityRoute is Recoverable, IBasinLiquidityRoute {
 
     /// @inheritdoc IBasinLiquidityRoute
     function setCredit(address vault, uint128 credit_) external {
-        require(msg.sender == basin.liquidityProvider(), NotLiquidityProvider());
+        require(msg.sender == liquidityProvider, NotLiquidityProvider());
 
         _lines[vault].credit = credit_;
         emit SetCredit(_details(vault).poolId, vault, credit_);
+    }
+
+    /// @inheritdoc IBasinLiquidityRoute
+    function withdrawLiquidity(address asset, uint256 assets) external {
+        require(msg.sender == liquidityProvider, NotLiquidityProvider());
+
+        uint256 withdrawn = basin.withdraw(asset, msg.sender, assets);
+        emit BasinLiquidityWithdrawn(asset, msg.sender, withdrawn);
     }
 
     //----------------------------------------------------------------------------------------------
@@ -87,12 +103,13 @@ contract BasinLiquidityRoute is Recoverable, IBasinLiquidityRoute {
         VaultDetails memory details = _details(vault);
         _lines[vault].receivable += assets;
 
-        // Booked before the venue is called, as the vault books the cash before calling this: the pool's balance
-        // sheet never shows the cash without the debt while the venue runs.
-        uint256 liabilityId = _liabilityId(details);
-        accountingToken.mint(address(this), liabilityId, assets, details.scId);
-        accountingToken.approve(address(spoke), liabilityId, assets);
-        spoke.deposit(details.poolId, details.scId, address(accountingToken), liabilityId, assets);
+        // Booked before the venue is called: the pool's balance sheet never shows the cash without the debt while the
+        // venue runs.
+        spoke.noteDeposit(details.poolId, details.scId, details.asset, 0, assets);
+        uint256 tokenId = _liabilityId(details, vault);
+        accountingToken.mint(address(this), tokenId, assets, details.scId);
+        accountingToken.approve(address(spoke), tokenId, assets);
+        spoke.deposit(details.poolId, details.scId, address(accountingToken), tokenId, assets);
 
         // Measured at the vault, whatever the venue reports.
         uint256 before = IERC20(details.asset).balanceOf(vault);
@@ -110,25 +127,26 @@ contract BasinLiquidityRoute is Recoverable, IBasinLiquidityRoute {
         VaultDetails memory details = _details(vault);
         require(spokeRegistry.manager(details.poolId, msg.sender), NotManager());
 
-        _lines[vault].receivable -= assets;
+        uint128 owed = _lines[vault].receivable - assets;
+        _lines[vault].receivable = owed;
 
         // The provider is paid in full whatever the booking allows: a route that lost its roles, or
         // a liability another manager moved, leaves the rest for the pool to clear itself.
-        uint256 liabilityId = _liabilityId(details);
-        uint256 booked = _canBook(details)
-            ? spoke.availableBalanceOf(details.poolId, details.scId, address(accountingToken), liabilityId)
+        uint256 tokenId = _liabilityId(details, vault);
+        uint256 booked = _canBook(details.poolId, tokenId)
+            ? spoke.availableBalanceOf(details.poolId, details.scId, address(accountingToken), tokenId)
             : 0;
-        uint128 unbooked = MathLib.min(assets, booked).toUint128();
+        uint128 unbooked = MathLib.min(assets, booked > owed ? booked - owed : 0).toUint128();
         if (unbooked > 0) {
             // forgefmt: disable-next-item
             spoke.withdraw(
-                details.poolId, details.scId, address(accountingToken), liabilityId, address(this), unbooked
+                details.poolId, details.scId, address(accountingToken), tokenId, address(this), unbooked
             );
-            accountingToken.burn(address(this), liabilityId, unbooked, details.scId);
+            accountingToken.burn(address(this), tokenId, unbooked, details.scId);
         }
         if (unbooked < assets) emit BasinLiabilityLeftBooked(details.poolId, vault, assets - unbooked);
 
-        SafeTransferLib.safeTransferFrom(details.asset, msg.sender, basin.liquidityProvider(), assets);
+        SafeTransferLib.safeTransferFrom(details.asset, msg.sender, liquidityProvider, assets);
 
         emit BasinRepaid(details.poolId, vault, msg.sender, assets);
     }
@@ -153,12 +171,20 @@ contract BasinLiquidityRoute is Recoverable, IBasinLiquidityRoute {
     }
 
     /// @inheritdoc IBasinLiquidityRoute
+    function liabilityId(address vault) external view returns (uint256) {
+        VaultDetails memory details = _details(vault);
+        require(details.asset != address(0), ISpokeRegistry.UnknownVault());
+        return _liabilityId(details, vault);
+    }
+
+    /// @inheritdoc IBasinLiquidityRoute
     function available(address vault) external view returns (uint128 assets) {
         uint128 headroom = _headroom(vault);
         if (headroom == 0) return 0;
 
         VaultDetails memory details = _details(vault);
-        if (!_canBook(details)) return 0;
+        if (!_canBook(details.poolId, _liabilityId(details, vault))) return 0;
+        if (!basin.lpAssetAllowed(address(this), details.asset)) return 0;
 
         bytes memory data = abi.encodeCall(IGroveBasinLike.previewWithdraw, (details.asset, type(uint256).max));
         (bool success, bytes memory answer) = address(basin).staticcall(data);
@@ -180,14 +206,15 @@ contract BasinLiquidityRoute is Recoverable, IBasinLiquidityRoute {
 
     /// @dev Booking takes the pool's spoke manager role, minting rights on the accounting token and the
     ///      liability token registered on the spoke. The pool's spoke policy cannot be asked in a view.
-    function _canBook(VaultDetails memory details) internal view returns (bool) {
-        return spokeRegistry.manager(details.poolId, address(this))
-            && accountingToken.minters(details.poolId, address(this))
-            && !spokeRegistry.assetToId(address(accountingToken), _liabilityId(details)).isNull();
+    function _canBook(PoolId poolId, uint256 tokenId) internal view returns (bool) {
+        return spokeRegistry.manager(poolId, address(this)) && accountingToken.minters(poolId, address(this))
+            && !spokeRegistry.assetToId(address(accountingToken), tokenId).isNull();
     }
 
-    function _liabilityId(VaultDetails memory details) internal view returns (uint256) {
-        return accountingToken.toTokenId(details.poolId, details.asset, true);
+    /// @dev Never zero in the tag bits, so never an id another minter books into by `toTokenId` alone.
+    function _liabilityId(VaultDetails memory details, address vault) internal view returns (uint256) {
+        uint256 tag = (uint256(keccak256(abi.encode(address(this), vault))) >> 225) | 1;
+        return accountingToken.toTokenId(details.poolId, details.asset, true) | (tag << 224);
     }
 
     /// @dev From the registry, not the caller-chosen vault: an unknown address maps to no pool.

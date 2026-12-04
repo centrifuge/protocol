@@ -293,8 +293,8 @@ abstract contract ProRataTargets is MultiRequestTargets {
 
     /// @dev What each contributor can claim, folded or not, against the closed form of the cumulative settlement: the
     ///      credit is the floor of its slice of everything the fills made, the refund the floor of its slice of
-    ///      everything cancelled, and what it still has pending is its contribution less the settled slices (nothing
-    ///      once the hub has answered the whole bucket). Whatever the order of the folds and however many fills there
+    ///      everything cancelled, and what it still has pending is its contribution less the settled slices, a filled
+    ///      one only once it has some of the ledger's unit (nothing once the hub has answered the whole bucket). Whatever the order of the folds and however many fills there
     ///      were, the answer is the same.
     function _sharedViews(Shared memory s, bool done) internal {
         for (uint256 i; i < s.n; i++) {
@@ -312,7 +312,9 @@ abstract contract ProRataTargets is MultiRequestTargets {
                 "a shared window's claimable assets are not the contributor's slice"
             );
             uint256 pending = s.isDeposit ? s.vault.pendingDepositRequest(0, a) : s.vault.pendingRedeemRequest(0, a);
-            uint256 expected = done ? 0 : s.amount[i] - _slice(s, s.filled, i) - _slice(s, s.cancelled, i);
+            // A filled slice with none of the ledger's unit is held, so it is still pending
+            uint256 filled = credit == 0 ? 0 : _slice(s, s.filled, i);
+            uint256 expected = done ? 0 : s.amount[i] - filled - _slice(s, s.cancelled, i);
             eq(pending, expected, "a shared window's pending is not the contributor's unsettled slice");
         }
     }

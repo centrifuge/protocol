@@ -131,6 +131,7 @@ abstract contract Setup is BaseSetup {
     address internal constant BSM = address(0xB000);
     address internal constant FEEDER = address(0xFEED);
     address internal constant LP = address(0x1A00);
+    address internal constant OTHER_LP = address(0x1A01);
     address internal constant REFUND = address(0xEEF0);
     address internal constant OUTSIDER = address(0xBAD0);
     address internal constant AUX_MANAGER = address(0xA0C0);
@@ -184,6 +185,7 @@ abstract contract Setup is BaseSetup {
     PerRequestPolicy internal perRequestPolicy;
     PerInvestorPolicy internal perInvestorPolicy;
     PerPeriodPolicy internal perPeriodPolicy;
+    PerPeriodPolicy internal noticePolicy;
     StdHubPolicy internal hubPolicy;
     ReserveInstantPolicy internal reserveInstantPolicy;
     VaultLiquidityRoute internal vaultRoute;
@@ -239,6 +241,7 @@ abstract contract Setup is BaseSetup {
     ///      does not ask the contract under test
     mapping(address vault => mapping(address who => bool)) internal ghostSponsor;
     IAsyncVault internal rebateVault;
+    RebatingInstantPolicy internal rebatingPolicy;
 
     // The NAV pool: a pool of its own whose networks are logical ids that nothing is deployed on, reported to the
     // hub as a spoke would, through the hub handler. Its NAV is signed per network and summed by the price manager.
@@ -275,6 +278,9 @@ abstract contract Setup is BaseSetup {
     uint64 internal ghostStrictPriceAnchor;
 
     function setup() internal virtual override {
+        // The notice vault's policy subtracts its offset from the time, which any chain is past; Foundry starts at 1. A
+        // whole day keeps every window boundary where it was
+        if (block.timestamp < 1 days) vm.warp(block.timestamp + 1 days);
         actors.push(address(0x10000));
         actors.push(address(0x20000));
         actors.push(address(0x30000));
@@ -457,6 +463,8 @@ abstract contract Setup is BaseSetup {
         perRequestPolicy = new PerRequestPolicy(true);
         perInvestorPolicy = new PerInvestorPolicy();
         perPeriodPolicy = new PerPeriodPolicy(PERIOD, 0, 0, 0);
+        // Windows offset from the hour, with notices that keep up to three windows of a side open at once
+        noticePolicy = new PerPeriodPolicy(PERIOD, 20 minutes, 30 minutes, 90 minutes);
         investorRouter = new VaultRouter(spoke, spokeRegistry, self);
         requestObserver = new CountingObserver();
         refusingObserver = new RevertingObserver();
@@ -535,20 +543,27 @@ abstract contract Setup is BaseSetup {
 
         // Pool A
         vaults.push(_deployVault(poolA, scA, _plugins(perRequestPolicy, false, address(0))));
-        VaultPlugins memory perPeriod = _plugins(perRequestPolicy, false, address(0));
-        perPeriod.requestPolicy = perPeriodPolicy;
-        // A short horizon, so own requests evict unsettled windows and keepers have work
-        vaults.push(_deployVault(poolA, scA, perPeriod, 4));
+        // Windows under a notice, at the smallest horizon the policy allows (its open windows): own requests evict
+        // unsettled windows, keepers have work, and a gift has one slot, never one held for an open window
+        VaultPlugins memory notice = _plugins(perRequestPolicy, false, address(0));
+        notice.requestPolicy = noticePolicy;
+        vaults.push(_deployVault(poolA, scA, notice, noticePolicy.maxOpenBuckets()));
         vaults.push(_deployVault(poolA, scA, _plugins(perRequestPolicy, true, address(vaultRoute))));
 
         basin = new ERC20Basin(usdc, LP);
         accountingToken = new AccountingToken(address(envoy));
-        basinRoute = new BasinLiquidityRoute(basin, spoke, address(envoy), accountingToken, address(root));
+        basinRoute = new BasinLiquidityRoute(basin, LP, spoke, address(envoy), accountingToken, address(root));
+        basin.setLiquidityProvider(address(basinRoute), false, true);
+        // A second provider on the basin, which has no say over the route
+        basin.setLiquidityProvider(OTHER_LP, true, true);
         VaultPlugins memory perInvestor = _plugins(perRequestPolicy, true, address(basinRoute));
         perInvestor.requestPolicy = perInvestorPolicy;
         vaults.push(_deployVault(poolA, scA, perInvestor));
 
-        // A horizon of 8, past what the controller's own slot holds, so the overflow slots are reached
+        // Windows without a notice, at a horizon of 8, past what the controller's own slot holds, so the overflow slots
+        // are reached
+        VaultPlugins memory perPeriod = _plugins(perRequestPolicy, false, address(0));
+        perPeriod.requestPolicy = perPeriodPolicy;
         vaults.push(_deployVault(poolA, scA, perPeriod, 8));
 
         _openInstantLane(poolA, vaults[2], 50, false);
@@ -556,7 +571,8 @@ abstract contract Setup is BaseSetup {
 
         // A vault whose instant policy rebates every trade, paid by an account that has approved it
         VaultPlugins memory rebating = _plugins(perRequestPolicy, false, address(0));
-        rebating.instantPolicy = IInstantPolicy(address(new RebatingInstantPolicy(REBATER, 25)));
+        rebatingPolicy = new RebatingInstantPolicy(REBATER, 25);
+        rebating.instantPolicy = IInstantPolicy(address(rebatingPolicy));
         rebateVault = _deployVault(poolA, scA, rebating);
         usdc.mint(REBATER, 1_000_000 * ONE_ASSET);
         vm.prank(REBATER);
@@ -699,7 +715,7 @@ abstract contract Setup is BaseSetup {
     }
 
     function _basinLiabilityTokenId() internal view returns (uint256) {
-        return accountingToken.toTokenId(poolA, address(usdc), true);
+        return basinRoute.liabilityId(address(vaults[3]));
     }
 
     function _plugins(IRequestPolicy requestPolicy, bool instant, address route)
@@ -750,14 +766,26 @@ abstract contract Setup is BaseSetup {
         _navCall(abi.encode(uint8(INAVManager.ManagerCall.InitializeLiability), scN, navAssets[3]));
     }
 
-    /// @dev The network's NAV from the raw amounts: assets scaled to 18 decimals, less the liability, which has no
-    ///      gain or loss since every valuation is 1:1
+    /// @dev The network's NAV from the raw amounts: assets scaled to the pool currency's decimals, less the liability,
+    ///      which has no gain or loss since every valuation is 1:1
     function _ghostNav(uint16 net) internal view returns (int256 nav) {
         for (uint256 i; i < 4; i++) {
             if (navAssets[i].centrifugeId() != net) continue;
-            int256 value = int256(ghostNavAmount[i] * 10 ** (18 - navDecimals[i]));
+            int256 value = navDecimals[i] >= SHARE_DECIMALS
+                ? int256(ghostNavAmount[i] / _navUnit(i))
+                : int256(ghostNavAmount[i] * 10 ** (SHARE_DECIMALS - navDecimals[i]));
             nav += i == 3 ? -value : value;
         }
+    }
+
+    /// @dev The smallest amount of a NAV asset worth one unit of the pool currency. Reports move whole multiples of it,
+    ///      so every valuation is exact and `_ghostNav` needs no rounding model.
+    function _navUnit(uint256 i) internal view returns (uint256) {
+        return navDecimals[i] > SHARE_DECIMALS ? 10 ** (navDecimals[i] - SHARE_DECIMALS) : 1;
+    }
+
+    function _wholeUnits(uint256 amount, uint256 unit) internal pure returns (uint256) {
+        return amount / unit * unit;
     }
 
     function _navCall(bytes memory payload) internal {
@@ -900,6 +928,14 @@ abstract contract Setup is BaseSetup {
         hub.notifyAssetPrice(poolId, scId, usdcId, REFUND);
     }
 
+    /// @dev A manager reserving past the escrow's total (legal: reserving ahead of arrival) leaves no
+    ///      unreserved balance, and `withdrawReserved` releases a claim only out of that, so payouts wait
+    ///      for the manager to fund the escrow or unreserve. Liveness is asserted outside that state.
+    function _overReserved() internal view returns (bool) {
+        (uint128 total, uint128 reserved) = _escrow(poolA).holding(scA, address(usdc), 0);
+        return reserved > total;
+    }
+
     function _escrow(PoolId poolId) internal view returns (IEscrow) {
         return spoke.escrow(poolId);
     }
@@ -925,15 +961,15 @@ abstract contract Setup is BaseSetup {
 
         usdc.mint(INVESTOR_D, ACTOR_FUNDS);
         _updateRestriction(poolD, scD, _memberMsg(INVESTOR_D));
-        uint256 first = _request(vaultD, INVESTOR_D, 1e10);
-        _fulfillD(first, 1e10);
+        uint256 first = _request(vaultD, INVESTOR_D, 10_000 * ONE_ASSET);
+        _fulfillD(first, 10_000 * ONE_ASSET);
         uint256 claimable = vaultD.maxMint(INVESTOR_D);
         vm.prank(INVESTOR_D);
         vaultD.mint(claimable, INVESTOR_D, INVESTOR_D);
         vm.prank(INVESTOR_D);
         vaultD.requestRedeem(claimable / 2, INVESTOR_D, INVESTOR_D);
         _submitQueues(poolD, scD, address(vaultD));
-        _fulfillD(_request(vaultD, INVESTOR_D, 4e9), 2e9);
+        _fulfillD(_request(vaultD, INVESTOR_D, 4_000 * ONE_ASSET), 2_000 * ONE_ASSET);
         // Pool B's queues are submitted too, so the hub's holding and issuance carry its positions and a
         // stray write has a hub-side number to change; D's second request leaves its queue non-empty
         _submitQueues(poolB, scB, address(vaultB));

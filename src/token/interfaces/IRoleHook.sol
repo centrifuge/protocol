@@ -4,11 +4,12 @@ pragma solidity >=0.5.0;
 import {IERC165} from "../../misc/interfaces/IERC7575.sol";
 
 /// @notice A requirement an account answers to on a share token. The hook decides what each role asks: the reference
-///         hook asks membership of the roles its policy mask sets, and refuses a frozen account in every role.
+///         hook asks membership of the roles its policy mask sets, refuses everyone a role the mask sets to nobody, and
+///         refuses a frozen account in every role.
 /// @dev    Some refusals trap value an investor already put in, so a hook refuses those only for what it exists to
 ///         enforce (a freeze, a sanction), and never by reverting or running out of gas, which refuses every role:
 ///         - `Exit`, `Payout` and `Refund` can trap funds: shares that cannot be redeemed, proceeds that cannot be
-///           paid, a cancelled amount that cannot be taken back. The reference hook asks no membership for `Refund`.
+///           paid, a cancelled amount that cannot be taken back. Every shipped flavor admits anyone to `Refund`.
 ///         - `Entry` traps funds on a deposit claim, a `Neutral` check of the controller: the filled shares stay in
 ///           the escrow. On a request or an instant deposit (`Grows`) it only turns new money away.
 ///         - `Transfer` holds shares where they are; the holder can still exit.
@@ -53,17 +54,23 @@ enum Effect {
 /// @dev    `assets` and `shares` are the value that moves, in both units, and `effect` what it does to positions, so a
 ///         hook that limits a position, an exit or a payout reads these and needs no knowledge of vault actions, and
 ///         no price of its own. The vault fills in the exact figure where it has one (an instant trade, a claim, a
-///         payout) and the other at the current price. While the price is not vouched for (before the first price,
+///         payout) and the other at the current price, rounded up. While the price is not vouched for (before the first price,
 ///         paused, stale, skewed) that estimate is `type(uint128).max`, so a limit refuses rather than passes. An
 ///         exit limit therefore reads `shares`, exact on a redeem request, and never `assets`, which would refuse
 ///         every exit. An exit reads as `Exit` from no one: the owner's shares leave.
+///         A claim has both figures exact: they are its slice of the controller's ledger, priced at the fill, not at
+///         the current price, so a claim's `assets` is what the position cost, not what it is worth now. A refund has
+///         no shares behind it. Paid to another receiver, a deposit refund adds its value at the current price to the
+///         claim's `assets`, while on a redeem claim `shares` counts the filled part only and `assets` everything
+///         paid, the refund included, so a payout limit reads `assets`.
 ///         Some growth also has a share leg the transfer hook sees after the check: an instant deposit's issuance
 ///         (`IShareTokenHook.Kind.Mint`) and a claim's delivery out of the escrow (`Kind.Release`). A hook that limits
 ///         a position counts it once, here, and on the transfer callback limits only the movements no role check
 ///         covers: `Kind.Transfer` to an investor, such as a holder's transfer. A cross-chain receipt is not limited
 ///         (`from` is the cross-chain source): the source has burned the shares and cannot see the position here,
 ///         so a refusal traps them in the gateway until it passes. The two run
-///         at different times: role checks before the vault changes state, the transfer callback after the token
+///         at different times: role checks before the vault changes the position (for a routed instant redemption,
+///         after the route draw has booked its cash into the escrow), the transfer callback after the token
 ///         moved the shares (its view twin, `checkTransferRestriction`, before), so a balance read in the callback
 ///         already includes the value.
 struct RoleCheck {
@@ -89,12 +96,15 @@ struct RoleCheck {
 ///         investor.
 interface IRoleHook is IERC165 {
     /// @notice Enforces every check on `token`; MUST revert when one is not met.
-    /// @dev    The checks run before the vault changes state, so a hook that reads the vault's views for a position
-    ///         sees it without the effect of the checks, and adds it. That holds for every action: a claim runs its
-    ///         checks before the ledger is debited, and a fold the vault runs first only moves value from pending to
-    ///         claimable, which a position counts once. A stateful hook MUST NOT add figures across checks, which can
-    ///         name the same value twice (a claim's controller and its receiver). The reference hook ignores the
-    ///         figures and the effect.
+    /// @dev    The checks run before the vault changes the position, so a hook that reads the vault's views for a
+    ///         position sees it without the effect of the checks, and adds it. That holds for every action: a claim
+    ///         runs its checks before the ledger is debited, and a fold the vault runs first only moves value from
+    ///         pending to claimable, which a position counts once. An instant redemption that draws from a liquidity
+    ///         route runs its checks after the draw, right before the burn, so code the draw runs cannot move the
+    ///         position between the check and the burn; by then the draw's cash is already in the escrow. A stateful
+    ///         hook MUST NOT add figures across checks, which can name the same value twice (a claim's controller and
+    ///         its receiver). The reference hook ignores the figures, and reads the effect only to check a position
+    ///         that `Moves` as a transfer too.
     /// @dev    The reference hook is stateless and accepts any caller. A stateful hook MUST check that `msg.sender`
     ///         is a contract it serves for `token`, and key its state by that, not by anything the caller passes.
     ///         The checks are one operation, so a hook may judge them together.
@@ -107,8 +117,9 @@ interface IRoleHook is IERC165 {
 
     /// @notice The largest figures for which every check in `checks` would pass, were the action scaled down: a limit
     ///         on its `assets` and one on its `shares`, `type(uint256).max` for a figure the checks do not limit. A
-    ///         vault's `max*` views scale their capacity to the tighter of the two, then ask `checkRoles` at that
-    ///         amount, so a lower limit (a minimum investment) or a refusal is not expressed here but shows there.
+    ///         vault's instant `max*` views scale their capacity to the tighter of the two, then ask `checkRoles` at
+    ///         that amount, so a lower limit (a minimum investment) or a refusal is not expressed here but shows there.
+    ///         Its claim `max*` ask `checkRoles` about the whole fill and do not read this.
     ///         The figures the checks carry are the caller's capacity and may be ignored.
     function maxAllowed(address token, RoleCheck[] calldata checks)
         external

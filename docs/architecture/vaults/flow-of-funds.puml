@@ -157,14 +157,18 @@ Escrow --> Investor : transfer assets
 == instant paths (instant policy configured) ==
 
 Investor -> Vault : deposit() / mint() with nothing claimable and no own request pending
-Vault -> Vault : instantPolicy.onInstantDeposit() -> fee, recipient
+Vault -> Vault : instantPolicy.quoteInstantDeposit() -> fee, recipient
+Vault -> Vault : gross <= instantPolicy.maxInstantDeposit()
+Vault -> Vault : instantPolicy.onInstantDeposit() (record, gate)
 Vault -> Hook : onRoles([Entry 0 caller, assets, shares, Neutral], [Entry caller receiver, assets, shares, Grows])
 Vault -> Spoke : noteDeposit(assets less a paid fee)
 Vault -> Spoke : issue(shares, receiver)
 Vault -> Escrow : transfer assets (a paid fee goes to the recipient; with no recipient it stays in the escrow)
 
 Investor -> Vault : withdraw() / redeem() with nothing claimable and no own request pending
-Vault -> Vault : instantPolicy.onInstantRedeem() -> fee, recipient
+Vault -> Vault : instantPolicy.quoteInstantRedeem() -> fee, recipient
+Vault -> Vault : gross <= instantPolicy.maxInstantRedeem()
+Vault -> Vault : instantPolicy.onInstantRedeem() (record, gate)
 Vault -> Hook : onRoles([Exit 0 caller, payout, shares, Shrinks], [Payout caller receiver, payout, shares, Neutral])
 opt escrow short of the payout
     Vault -> Vault : liquidityRoute.provide() into Escrow

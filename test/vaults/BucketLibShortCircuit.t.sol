@@ -81,9 +81,11 @@ contract ShortCircuitHarness {
     function pendingReference(uint96 localId, address controller) public view returns (uint128) {
         Bucket storage b = s.buckets[localId];
         if (s.outstanding(localId) == 0) return 0;
-        uint128 contributed = s.contributions[localId][controller].amount;
+        Contribution storage c = s.contributions[localId][controller];
         (uint128 assets, uint128 shares, uint128 cancelled,) = s.settled(localId, controller);
-        return MathLib.saturatingSub(contributed, (b.isDeposit ? assets : shares) + cancelled);
+        // A slice with nothing in the ledger's unit leaves the fill snapshot, so its native leg is still pending
+        uint128 native = b.isDeposit ? (shares == 0 ? c.foldedAssets : assets) : (assets == 0 ? c.foldedShares : shares);
+        return MathLib.saturatingSub(c.amount, native + cancelled);
     }
 
     /// @dev `unfolded` before the short-circuit: every horizon entry through the full settlement math,
@@ -105,14 +107,14 @@ contract ShortCircuitHarness {
                 (uint128 sa, uint128 ss,, uint128 sn) = s.settled(localId, controller);
                 uint128 settledPart = _remainder(localId, controller) - pendingReference(localId, controller);
                 if (s.buckets[localId].isDeposit) {
-                    if (ss != c.foldedShares) {
+                    if (ss != 0) {
                         u.depositShares += ss - c.foldedShares;
                         u.depositAssets += sa - c.foldedAssets;
                     }
                     u.depositPending -= settledPart;
                     if (sn != 0) u.refundAssets += sn - c.foldedCancelledNet;
                 } else {
-                    if (sa != c.foldedAssets) {
+                    if (sa != 0) {
                         u.redeemShares += ss - c.foldedShares;
                         u.redeemAssets += sa - c.foldedAssets;
                     }

@@ -150,8 +150,12 @@ library BucketLib {
 
     /// @notice Folds a contributor's newly settled slice of bucket `localId` into their claimable `ledger`,
     ///         the one place claimable balances grow, and cleans the contribution up once the bucket is spent.
-    ///         A side is gated on its ledger's unit (shares to mint, assets to withdraw): a slice that floors
-    ///         to zero in it is dust, as in `HorizonLib.unfolded`. Returns whether the contribution is settled.
+    ///         A side is gated on its ledger's unit (shares to mint, assets to withdraw): while the contribution's
+    ///         settled slice floors to zero in it, a fold credits nothing and leaves the fill snapshot where it was,
+    ///         so its other unit stays pending and is credited with the first later fill that gives the slice its
+    ///         ledger unit, as in `HorizonLib.unfolded`. From then on every fold credits both units, so the fold's
+    ///         timing moves neither. What a spent bucket leaves uncredited is dust. Returns whether the contribution
+    ///         is settled.
     /// @dev    The ledger's counters are `uint128`. A fold whose credit would overflow one is deferred: it changes
     ///         nothing, so the position stays unfolded and keeps counting as pending, and a fold after the ledger is
     ///         claimed down credits it: a claim's while the position is in the controller's horizon, `foldRequest`
@@ -175,13 +179,13 @@ library BucketLib {
 
         c.foldedSettlements = b.settlements;
         _advance(s, b, c, controller, x);
-        bool credited = _credit(ledger, controller, localId, b.isDeposit, x);
+        _credit(ledger, controller, localId, b.isDeposit, x);
         emit IVaultEvents.RequestFolded(
             VaultRequestIdLib.ofThis(localId),
             controller,
             b.isDeposit,
-            credited ? x.newAssets : 0,
-            credited ? x.newShares : 0,
+            x.newAssets,
+            x.newShares,
             x.newCancelledGross,
             x.newCancelledNet,
             _pendingAtFold(b, c),
@@ -194,7 +198,9 @@ library BucketLib {
     /// @notice Reassigns `from`'s entire contribution in bucket `localId` to `to` (ERC-8161). The caller must have
     ///         folded `from` first, so the snapshot moves cleanly, and drops it from `from`'s horizon. A fold that was
     ///         deferred leaves `from`'s settled slice unfolded, and moving it would hand that slice to `to`, so the
-    ///         transfer waits until it folds. Returns the amount contributed that moved.
+    ///         transfer waits until it folds. A filled slice the fold held back, the contribution's slice flooring to
+    ///         zero in the ledger's unit, is still pending and moves with the contribution, so `to` is credited it.
+    ///         Returns the amount contributed that moved.
     function transfer(State storage s, uint96 localId, address from, address to) internal returns (uint128 moved) {
         require(from != to && to != address(0), IVaultErrors.InvalidController());
         Bucket storage b = s.buckets[localId];
@@ -230,10 +236,10 @@ library BucketLib {
     function pendingNow(State storage s, uint96 localId, address controller) internal view returns (uint128) {
         Bucket storage b = s.buckets[localId];
         Contribution storage c = s.contributions[localId][controller];
-        // Invariant (6): a contributor whose fold is current has its settled slice as its snapshot.
+        // Invariant (6): a contributor whose fold is current has nothing left to fold.
         if (c.foldedSettlements == b.settlements) return _pendingAtFold(b, c);
-        (uint128 settledAssets, uint128 settledShares, uint128 cancelledGross,) = _settled(b, c.amount);
-        return _pendingAfterSettled(b, c.amount, b.isDeposit ? settledAssets : settledShares, cancelledGross);
+        Slice memory x = _slice(b, c);
+        return _pendingAfterSettled(b, c.amount, b.isDeposit ? x.settledAssets : x.settledShares, x.cancelledGross);
     }
 
     /// @notice A controller's pending amount in one bucket as of its last fold: settled slices not yet folded
@@ -261,24 +267,19 @@ library BucketLib {
             ? _fits(ledger, isDeposit, x, u.depositShares, u.depositAssets, u.refundAssets)
             : _fits(ledger, isDeposit, x, u.redeemShares, u.redeemAssets, u.refundShares);
         if (!fits) return;
-        bool credited = _creditable(isDeposit, x.newAssets, x.newShares);
 
         uint128 stillPending =
             _pendingAfterSettled(b, c.amount, isDeposit ? x.settledAssets : x.settledShares, x.cancelledGross);
         uint128 settledPart = _pendingAtFold(b, c) - stillPending;
 
         if (isDeposit) {
-            if (credited) {
-                u.depositShares += x.newShares;
-                u.depositAssets += x.newAssets;
-            }
+            u.depositShares += x.newShares;
+            u.depositAssets += x.newAssets;
             u.depositPending -= settledPart;
             u.refundAssets += x.newCancelledNet;
         } else {
-            if (credited) {
-                u.redeemShares += x.newShares;
-                u.redeemAssets += x.newAssets;
-            }
+            u.redeemShares += x.newShares;
+            u.redeemAssets += x.newAssets;
             u.redeemPending -= settledPart;
             u.refundShares += x.newCancelledNet;
         }
@@ -301,7 +302,7 @@ library BucketLib {
     ) private {
         // The floor-rounding dust a completed contribution leaves behind is no longer pending either.
         s.sides[controller][b.isDeposit].pending -= _pendingAtFold(b, c);
-        bool credited = _credit(ledger, controller, localId, b.isDeposit, x);
+        _credit(ledger, controller, localId, b.isDeposit, x);
 
         // A sole owner's bucket is retired so its id can be reused; a shared one keeps its totals for later folds.
         bool retired = c.amount == b.total;
@@ -309,8 +310,8 @@ library BucketLib {
             VaultRequestIdLib.ofThis(localId),
             controller,
             b.isDeposit,
-            credited ? x.newAssets : 0,
-            credited ? x.newShares : 0,
+            x.newAssets,
+            x.newShares,
             x.newCancelledGross,
             x.newCancelledNet,
             0,
@@ -324,9 +325,16 @@ library BucketLib {
     /// @dev What a fold would credit now: the settled slice of a contribution less its folded snapshot, with the
     ///      slice itself so a fold can move the snapshot up to it. Cannot underflow (invariant 3). The
     ///      cancellation part is skipped without a cancellation, which leaves both snapshots at zero; both are
-    ///      checked, since a gross flooring to zero can carry a net of one.
+    ///      checked, since a gross flooring to zero can carry a net of one. A side is gated on its ledger's unit
+    ///      (shares to mint, assets to withdraw), over the whole slice rather than what is new in it: a slice
+    ///      with none of it is not credited and its fill stays at the snapshot, since moving past it would drop
+    ///      its other unit from every later fold, while a fill that adds only the other unit to a credited slice
+    ///      is credited, as a single fold at the end would.
     function _slice(Bucket storage b, Contribution storage c) private view returns (Slice memory x) {
         (x.settledAssets, x.settledShares, x.cancelledGross, x.cancelledNet) = _settled(b, c.amount);
+        if (b.isDeposit ? x.settledShares == 0 : x.settledAssets == 0) {
+            (x.settledAssets, x.settledShares) = (c.foldedAssets, c.foldedShares);
+        }
         x.newAssets = x.settledAssets - c.foldedAssets;
         x.newShares = x.settledShares - c.foldedShares;
         if (x.cancelledGross != 0 || x.cancelledNet != 0) {
@@ -352,8 +360,8 @@ library BucketLib {
 
     /// @dev Whether crediting `x` stays inside the ledger's `uint128` counters on top of what is already unfolded
     ///      (`unfoldedShares`, `unfoldedAssets` and `unfoldedRefund`, of `isDeposit`'s side), as the fold would apply
-    ///      it: the side's shares and assets when the slice is creditable, and its refund counter (assets on a
-    ///      deposit, shares on a redeem) for the cancellation. The fold passes zeros, the views their running total,
+    ///      it: the side's shares and assets for the fill, and its refund counter (assets on a deposit, shares on a
+    ///      redeem) for the cancellation. The fold passes zeros, the views their running total,
     ///      so both defer the same entries.
     function _fits(
         InvestmentState storage ledger,
@@ -364,30 +372,20 @@ library BucketLib {
         uint256 unfoldedRefund
     ) private view returns (bool) {
         uint256 max = type(uint128).max;
-        if (_creditable(isDeposit, x.newAssets, x.newShares)) {
-            uint256 shares = (isDeposit ? ledger.depositShares : ledger.redeemShares) + unfoldedShares;
-            uint256 assets = (isDeposit ? ledger.depositAssets : ledger.redeemAssets) + unfoldedAssets;
-            if (shares + x.newShares > max || assets + x.newAssets > max) return false;
-        }
+        uint256 shares = (isDeposit ? ledger.depositShares : ledger.redeemShares) + unfoldedShares;
+        uint256 assets = (isDeposit ? ledger.depositAssets : ledger.redeemAssets) + unfoldedAssets;
+        if (shares + x.newShares > max || assets + x.newAssets > max) return false;
         if (x.newCancelledNet == 0) return true;
         uint256 refund = (isDeposit ? ledger.refundAssets : ledger.refundShares) + unfoldedRefund;
         return refund + x.newCancelledNet <= max;
     }
 
-    /// @dev A side is gated on its ledger's unit (shares to mint, assets to withdraw): a slice that floors to
-    ///      zero in it is dust. The fold and the views agree through this one answer.
-    function _creditable(bool isDeposit, uint128 assets, uint128 shares) private pure returns (bool) {
-        return isDeposit ? shares > 0 : assets > 0;
-    }
-
-    /// @dev Credits `x` to the ledger and returns whether its filled leg counted: in the unit the ledger does not keep,
-    ///      a slice that floors to dust credits nothing.
+    /// @dev Credits `x` to the ledger, which `_slice` has already gated on the ledger's unit.
     function _credit(InvestmentState storage ledger, address controller, uint96 localId, bool isDeposit, Slice memory x)
         private
-        returns (bool credited)
     {
         uint256 requestId = VaultRequestIdLib.ofThis(localId);
-        credited = _creditable(isDeposit, x.newAssets, x.newShares);
+        bool credited = x.newAssets != 0 || x.newShares != 0;
         if (isDeposit) {
             if (credited) {
                 ledger.depositShares += x.newShares;

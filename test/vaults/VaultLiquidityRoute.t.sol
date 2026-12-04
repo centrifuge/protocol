@@ -13,7 +13,7 @@ import {ShareClassId} from "../../src/core/types/ShareClassId.sol";
 import {ISpokeRegistry, VaultDetails} from "../../src/core/spoke/interfaces/ISpokeRegistry.sol";
 
 import {IVault} from "../../src/vaults/interfaces/IVault.sol";
-import {IAsyncVault} from "../../src/vaults/interfaces/IAsyncVault.sol";
+import {IAsyncVault, IVaultBase} from "../../src/vaults/interfaces/IAsyncVault.sol";
 import {VaultLiquidityRoute} from "../../src/vaults/liquidity/VaultLiquidityRoute.sol";
 import {IVaultLiquidityRoute} from "../../src/vaults/liquidity/interfaces/IVaultLiquidityRoute.sol";
 
@@ -47,9 +47,16 @@ contract Token {
         frozen[who] = true;
     }
 
+    /// @dev A cap on one transfer's size, as an amount-sensitive hook sets; zero for none.
+    uint256 public maxTransfer;
+
+    function setMaxTransfer(uint256 amount) external {
+        maxTransfer = amount;
+    }
+
     /// @dev The share token's restriction view, as `IShareToken` exposes it.
-    function checkTransferRestriction(address from, address to, uint256) external view returns (bool) {
-        return !frozen[from] && !frozen[to];
+    function checkTransferRestriction(address from, address to, uint256 amount) public view returns (bool) {
+        return !frozen[from] && !frozen[to] && (maxTransfer == 0 || amount <= maxTransfer);
     }
 
     function approve(address spender, uint256 amount) external returns (bool) {
@@ -58,14 +65,14 @@ contract Token {
     }
 
     function transfer(address to, uint256 amount) external returns (bool) {
-        require(!frozen[msg.sender] && !frozen[to], "frozen");
+        require(checkTransferRestriction(msg.sender, to, amount), "frozen");
         balanceOf[msg.sender] -= amount;
         balanceOf[to] += amount;
         return true;
     }
 
     function transferFrom(address from, address to, uint256 amount) external returns (bool) {
-        require(!frozen[from] && !frozen[to], "frozen");
+        require(checkTransferRestriction(from, to, amount), "frozen");
         if (msg.sender != from) allowance[from][msg.sender] -= amount;
         balanceOf[from] -= amount;
         balanceOf[to] += amount;
@@ -83,12 +90,17 @@ contract UnderlyingVault {
     address public source;
     uint256 public price; // assets per share, 1e18
     uint256 public exitFeeBps;
+    address public instantPolicy = address(1);
 
     constructor(Token shareToken_, Token asset_, address escrow_, uint256 price_) {
         shareToken = shareToken_;
         asset = asset_;
         escrow = escrow_;
         price = price_;
+    }
+
+    function setInstantPolicy(address instantPolicy_) external {
+        instantPolicy = instantPolicy_;
     }
 
     function setSource(address source_) external {
@@ -121,7 +133,7 @@ contract UnderlyingVault {
 
     /// @dev Inflates `previewWithdraw` without moving `previewRedeem` or the burn, so the quote and
     ///      what the exit consumes disagree. The route takes both from a contract it does not control,
-    ///      which is the situation its `shares <= held` assertion exists for.
+    ///      which is the situation its `shares <= held` check exists for.
     uint256 public quoteSkewBps;
 
     function setQuoteSkew(uint256 bps) external {
@@ -174,21 +186,51 @@ contract UnderlyingVault {
         return shares + (shares * quoteSkewBps) / 10_000;
     }
 
-    function maxWithdraw(address) external view returns (uint256) {
+    /// @dev A claim of the caller's own on this vault, which an exit takes first and pays without burning, as a
+    ///      real vault does for a controller in async mode.
+    uint256 public claimOf;
+
+    function setClaim(uint256 amount) external {
+        claimOf = amount;
+    }
+
+    /// @dev Records the caller's balance of this token when the exit starts.
+    Token public watched;
+    uint256 public watchedAtExit;
+
+    function watch(Token token) external {
+        watched = token;
+    }
+
+    /// @dev The owner's own claim, or else what its shares fetch, as the real vault caps an instant exit at the
+    ///      owner's balance.
+    function maxWithdraw(address owner) external view returns (uint256) {
         require(!broken, "invalid price");
-        return previewRedeem(shareToken.totalSupply());
+        return claimOf != 0 ? claimOf : previewRedeem(shareToken.balanceOf(owner));
     }
 
-    function withdrawCapacity(address owner) external view returns (uint256) {
-        return this.maxWithdraw(owner);
+    function claimableWithdraw(address) external view returns (uint256) {
+        return claimOf;
     }
 
-    /// @dev The instant exit: burn the caller's shares, top the escrow up from the route if it cannot
-    ///      cover the payout, then pay the receiver.
+    function withdrawCapacity(address) external view returns (uint256) {
+        require(!broken, "invalid price");
+        return claimOf != 0 ? claimOf : previewRedeem(shareToken.totalSupply());
+    }
+
+    /// @dev The caller's claim if it has one, as the real vault's async mode, or else the instant exit: burn the
+    ///      caller's shares. Either way the escrow is topped up from the route if it cannot cover the payout.
     function withdraw(uint256 assets, address receiver) external returns (uint256) {
-        uint256 shares = _burnFor(assets);
-        shareToken.transferFrom(msg.sender, address(this), shares);
-        shareToken.burn(address(this), shares);
+        if (address(watched) != address(0)) watchedAtExit = watched.balanceOf(msg.sender);
+
+        uint256 shares;
+        if (claimOf != 0) {
+            claimOf -= assets;
+        } else {
+            shares = _burnFor(assets);
+            shareToken.transferFrom(msg.sender, address(this), shares);
+            shareToken.burn(address(this), shares);
+        }
 
         if (asset.balanceOf(escrow) < assets) {
             IBasinRouteLike(source).provide(address(this), uint128(assets - asset.balanceOf(escrow)));
@@ -201,17 +243,24 @@ contract UnderlyingVault {
     }
 }
 
-/// @dev Stands in for the spoke's balance sheet where the route touches it: `withdraw` releases a
-///      holding out of the top pool's escrow to a manager, moving the tokens as the real one would.
-///      Everything else the route reads is mocked per test.
+/// @dev Stands in for the spoke's balance sheet where the route touches it: `noteDeposit` books cash, and `withdraw`
+///      releases a holding out of the top pool's escrow to a manager, moving the tokens as the real one would, and
+///      records the cash booked by then. Everything else the route reads is mocked per test.
 contract ReleasingSpoke {
     address public immutable escrow;
+    uint256 public booked;
+    uint256[] public bookedAtRelease;
 
     constructor(address escrow_) {
         escrow = escrow_;
     }
 
+    function noteDeposit(PoolId, ShareClassId, address, uint256, uint128 amount) external {
+        booked += amount;
+    }
+
     function withdraw(PoolId, ShareClassId, address asset, uint256, address receiver, uint128 amount) external {
+        bookedAtRelease.push(booked);
         Token(asset).transferFrom(escrow, receiver, amount);
     }
 }
@@ -253,6 +302,11 @@ contract BasinLike {
 /// @dev An underlying whose quote never ends, as two pools holding each other's shares and routing to each other
 ///      make one: each `available` asks the other, recursing until the gas is gone.
 contract GasBurningUnderlying {
+    /// @dev The instant lane the route asks for when it is configured, claimed whatever the contract does.
+    function instantPolicy() external pure returns (address) {
+        return address(1);
+    }
+
     function withdrawCapacity(address) external view returns (uint256) {
         while (gasleft() > 0) {}
         return 0;
@@ -261,6 +315,11 @@ contract GasBurningUnderlying {
 
 /// @dev Answers every quote with a large payload, the cost of copying which falls on the caller.
 contract ReturnBombUnderlying {
+    /// @dev The instant lane the route asks for when it is configured, claimed whatever the contract does.
+    function instantPolicy() external pure returns (address) {
+        return address(1);
+    }
+
     function withdrawCapacity(address) external pure returns (uint256) {
         assembly {
             mstore(0, 1)
@@ -273,21 +332,39 @@ contract ReturnBombUnderlying {
             mstore(0, 1)
             return(0, 300000)
         }
+    }
+
+    function previewWithdraw(uint256) external pure returns (uint256) {
+        return 1;
     }
 }
 
 contract MaxQuotingUnderlying {
+    /// @dev The instant lane the route asks for when it is configured, claimed whatever the contract does.
+    function instantPolicy() external pure returns (address) {
+        return address(1);
+    }
+
     function withdrawCapacity(address) external pure returns (uint256) {
         return type(uint256).max;
     }
 
     function previewRedeem(uint256) external pure returns (uint256) {
         return type(uint256).max;
+    }
+
+    function previewWithdraw(uint256) external pure returns (uint256) {
+        return 1;
     }
 }
 
 /// @dev Answers every call with success and a single nonzero byte, less than the word the route decodes.
 contract ShortAnswerUnderlying {
+    /// @dev The instant lane the route asks for when it is configured, claimed whatever the contract does.
+    function instantPolicy() external pure returns (address) {
+        return address(1);
+    }
+
     fallback() external {
         assembly {
             mstore(0, shl(248, 1))
@@ -361,9 +438,6 @@ contract VaultLiquidityRouteTest is Test {
 
         // The route is a manager of the top pool, so it may release its holdings.
         vm.mockCall(spokeRegistry, abi.encodeWithSelector(ISpokeRegistry.manager.selector), abi.encode(true));
-
-        // `noteDeposit` books what comes back: the pool's own balance-sheet accounting.
-        vm.mockCall(spoke, abi.encodeWithSelector(ISpoke.noteDeposit.selector), "");
     }
 
     function _register(address vault, PoolId poolId, ShareClassId scId, address asset) internal {
@@ -529,6 +603,25 @@ contract VaultLiquidityRouteTest is Test {
         route.fromHub(TOP_POOL, _routesPayload(_one(wrongAsset)));
     }
 
+    /// @dev A fully-async underlying has no instant exit to draw on, and its previews revert, so a draw could not
+    ///      size its burn even where a credited claim made `available` report one.
+    function testRoutesMustHaveAnInstantLane() public {
+        jtrsyVault.setInstantPolicy(address(0));
+
+        vm.prank(envoy);
+        vm.expectRevert(IVaultLiquidityRoute.NoInstantLane.selector);
+        route.fromHub(TOP_POOL, _routesPayload(_one(address(jtrsyVault))));
+    }
+
+    function testRoutesWithoutAnInstantPolicyGetterHaveNoInstantLane() public {
+        address noGetter = address(new IsContract());
+        _register(noGetter, JTRSY_POOL, JTRSY_SC, address(usdc));
+
+        vm.prank(envoy);
+        vm.expectRevert(IVaultLiquidityRoute.NoInstantLane.selector);
+        route.fromHub(TOP_POOL, _routesPayload(_one(noGetter)));
+    }
+
     function testOnlyTheVaultMayDraw() public {
         _configure(_one(address(jtrsyVault)));
 
@@ -591,27 +684,22 @@ contract VaultLiquidityRouteTest is Test {
         vm.prank(topVault);
         route.provide(topVault, 990e18);
 
-        // 999.9 shares covered the 990 payout plus the 9.9 fee; the rest went back to the escrow.
+        // 999.9 shares covered the 990 payout plus the 9.9 fee; the rest stayed in the escrow.
         assertEq(jtrsy.balanceOf(address(route)), 0, "nothing left resting on the route");
         assertEq(usdc.balanceOf(topVault), 990e18, "the full advertised capacity was raised");
     }
 
-    /// @dev The residual is re-noted to the pool's escrow, so an underlying returning more shares than it was handed
-    ///      would raise the pool's holding out of nothing. Returning all of them, burning none, is still accepted.
-    function testAnUnderlyingPushingBackExtraSharesIsRefused() public {
+    /// @dev Shares back on the route after the exit would have been absent from the pool's holding while the
+    ///      underlying ran, so even one is refused.
+    function testAnUnderlyingPushingBackSharesIsRefused() public {
         _configure(_one(address(jtrsyVault)));
         _hold(jtrsy, 1_000e18);
         basin.fund(1_000e18);
 
-        jtrsyVault.setPushBack(100e18 + 1);
+        jtrsyVault.setPushBack(1);
         vm.prank(topVault);
         vm.expectRevert(IVaultLiquidityRoute.ExcessShares.selector);
         route.provide(topVault, 100e18);
-
-        jtrsyVault.setPushBack(100e18);
-        vm.prank(topVault);
-        route.provide(topVault, 100e18);
-        assertEq(usdc.balanceOf(topVault), 100e18, "a draw that burned nothing still pays");
     }
 
     /// @dev Shares on the route that the draw did not release belong to another pool's draw in flight, so an
@@ -682,6 +770,49 @@ contract VaultLiquidityRouteTest is Test {
         assertEq(other.totalSupply(), 300e18, "and the second covered the remainder");
     }
 
+    /// @dev Every leg is booked and released before the first underlying runs, so an exit sees the whole draw in the
+    ///      pool's books, cash and released positions alike.
+    function testEveryLegIsReleasedBeforeAnyUnderlyingIsCalled() public {
+        address[] memory both = new address[](2);
+        both[0] = address(jtrsyVault);
+        both[1] = address(otherVault);
+        _configure(both);
+
+        _hold(jtrsy, 300e18);
+        _hold(other, 500e18);
+        basin.fund(1_000e18);
+        jtrsyVault.watch(other);
+
+        vm.prank(topVault);
+        route.provide(topVault, 500e18);
+
+        assertEq(jtrsyVault.watchedAtExit(), 200e18, "the second leg was released before the first underlying ran");
+        assertEq(other.balanceOf(topEscrow), 300e18, "and only what it burned left the escrow");
+    }
+
+    /// @dev A release transfers the underlying's share token, whose hook is another pool's code, so the cash a leg
+    ///      raises is booked right before its release and never ahead of a position still held: 10 in the first
+    ///      route and 990 in the second, a draw of 500 books 10 before the first release and 490 more before the
+    ///      second.
+    function testEachLegIsBookedRightBeforeItsRelease() public {
+        address[] memory both = new address[](2);
+        both[0] = address(jtrsyVault);
+        both[1] = address(otherVault);
+        _configure(both);
+
+        _hold(jtrsy, 10e18);
+        _hold(other, 990e18);
+        basin.fund(1_000e18);
+
+        vm.prank(topVault);
+        route.provide(topVault, 500e18);
+
+        ReleasingSpoke releasing = ReleasingSpoke(spoke);
+        assertEq(releasing.bookedAtRelease(0), 10e18, "the first leg's cash, at its release");
+        assertEq(releasing.bookedAtRelease(1), 500e18, "both legs' cash, at the second release");
+        assertEq(releasing.booked(), 500e18, "the whole draw, once");
+    }
+
     /// @dev All-or-nothing, like every liquidity route: a draw beyond what the positions can raise
     ///      fails rather than half-funding the exit.
     function testADrawBeyondTheHeldPositionsReverts() public {
@@ -748,42 +879,155 @@ contract VaultLiquidityRouteTest is Test {
     }
 
     /// @dev The capacity bound is fee-aware, so the burn fits the position by construction. The
-    ///      assertion is there because the two quotes come from a contract this one does not control:
-    ///      an underlying that under-quotes its exit and then over-quotes the burn would otherwise
-    ///      have the route try to spend shares the pool does not hold.
+    ///      check is there because the two quotes come from a contract this one does not control:
+    ///      an underlying that under-quotes its exit and then over-quotes the burn counts as nothing and is
+    ///      skipped, rather than having the route try to spend shares the pool does not hold, and the route
+    ///      behind it pays.
     function testAnUnderlyingThatMisquotesItsOwnBurnIsRefused() public {
-        _configure(_one(address(jtrsyVault)));
+        address[] memory both = new address[](2);
+        both[0] = address(jtrsyVault);
+        both[1] = address(otherVault);
+        _configure(both);
         _hold(jtrsy, 300e18);
+        _hold(other, 500e18);
         basin.fund(1_000e18);
 
         // The capacity it advertises is unchanged; only the burn it then asks for is inflated.
         jtrsyVault.setQuoteSkew(5_000);
+        assertEq(route.available(topVault), 500e18, "only the route behind it counts");
 
         vm.prank(topVault);
-        vm.expectRevert(IVaultLiquidityRoute.InsufficientLiquidity.selector);
         route.provide(topVault, 300e18);
+
+        assertEq(jtrsy.balanceOf(topEscrow), 300e18, "the misquoting route was not touched");
+        assertEq(other.balanceOf(topEscrow), 200e18, "the route behind it paid");
     }
 
-    /// @dev `previewWithdraw` rounds the share pull up so it covers the burn, so a draw can leave
-    ///      shares on the route. They belong to the pool, not to the route: whatever the redemption
-    ///      does not consume goes back to the escrow and is re-noted into the holding, rather than
-    ///      resting in a contract with no claim on it.
-    function testShareDustFromARedemptionGoesBackToThePool() public {
+    /// @dev An underlying that quotes more shares than its exit burns would have the route release them, sync the pool
+    ///      without them from inside the exit, and hand them back after. The released shares must all be burned.
+    function testAnUnderlyingLeavingReleasedSharesUnburnedIsRefused() public {
         _configure(_one(address(jtrsyVault)));
         _hold(jtrsy, 300e18);
         basin.fund(1_000e18);
-        // The quote over-pulls by 1%, the burn takes only what it needs.
+
+        // The quote over-pulls by 1%, the burn takes only what it needs. Its capacity stays inside the position.
         jtrsyVault.setQuoteSkew(100);
+        vm.mockCall(
+            address(jtrsyVault), abi.encodeWithSelector(UnderlyingVault.withdrawCapacity.selector), abi.encode(200e18)
+        );
+        vm.prank(topVault);
+        vm.expectRevert(IVaultLiquidityRoute.ExcessShares.selector);
+        route.provide(topVault, 100e18);
+    }
+
+    /// @dev A route with a claim of its own on the underlying (a position a sponsor credited it) is paid from that
+    ///      claim, which burns nothing, so it releases nothing of the pool's position for it.
+    function testAClaimOnTheUnderlyingReleasesNothing() public {
+        _configure(_one(address(jtrsyVault)));
+        _hold(jtrsy, 300e18);
+        basin.fund(1_000e18);
+        jtrsyVault.setClaim(100e18);
 
         vm.expectEmit(true, true, true, true, address(route));
-        emit IVaultLiquidityRoute.VaultRouteProvided(
-            TOP_POOL, topVault, address(jtrsyVault), 100e18, 100e18, 101e18, 1e18, 100e18
-        );
+        emit IVaultLiquidityRoute.VaultRouteProvided(TOP_POOL, topVault, address(jtrsyVault), 100e18, 100e18, 0, 0);
         vm.prank(topVault);
         route.provide(topVault, 100e18);
 
-        assertEq(jtrsy.balanceOf(address(route)), 0, "the route keeps no shares of its own");
-        assertEq(jtrsy.balanceOf(topEscrow), 200e18, "only the burn left the escrow");
+        assertEq(usdc.balanceOf(topVault), 100e18, "the claim paid the draw");
+        assertEq(jtrsy.balanceOf(topEscrow), 300e18, "and the position never left the escrow");
+    }
+
+    /// @dev The claim is the route's, which serves every pool routing to the underlying, so a pool draws on it only up
+    ///      to its own position's worth: a pool holding a sliver cannot take a claim credited for another's position.
+    function testAClaimIsDrawableOnlyUpToThePosition(uint128 position, uint128 claim) public {
+        position = uint128(bound(position, 1, 1e24));
+        claim = uint128(bound(claim, uint256(position) + 1, 1e27));
+        _configure(_one(address(jtrsyVault)));
+        _hold(jtrsy, position);
+        basin.fund(claim);
+        jtrsyVault.setClaim(claim);
+
+        assertEq(route.available(topVault), position, "the position's worth is what the route offers");
+
+        vm.prank(topVault);
+        vm.expectRevert(IVaultLiquidityRoute.InsufficientLiquidity.selector);
+        route.provide(topVault, position + 1);
+
+        vm.prank(topVault);
+        route.provide(topVault, position);
+
+        assertEq(usdc.balanceOf(topVault), position, "the claim paid the draw");
+        assertEq(jtrsyVault.claimOf(), claim - position, "the rest of the claim stays on the route");
+        assertEq(jtrsy.balanceOf(topEscrow), position, "and the position never left the escrow");
+    }
+
+    /// @dev An underlying that answers the capacity reads but cannot quote the burn is stepped over, like one that
+    ///      cannot quote at all, and the route behind it pays.
+    function testAnUnderlyingThatCannotQuoteTheBurnIsSkipped() public {
+        address[] memory both = new address[](2);
+        both[0] = address(jtrsyVault);
+        both[1] = address(otherVault);
+        _configure(both);
+        _hold(jtrsy, 300e18);
+        _hold(other, 500e18);
+        basin.fund(1_000e18);
+
+        vm.mockCallRevert(
+            address(jtrsyVault), abi.encodeWithSelector(UnderlyingVault.previewWithdraw.selector), "quote unavailable"
+        );
+
+        // What the route offers is what a draw can take: a draw of all of it goes through.
+        uint128 offered = route.available(topVault);
+        assertEq(offered, 500e18, "the route that cannot quote the burn counts as nothing");
+
+        vm.prank(topVault);
+        route.provide(topVault, offered);
+
+        assertEq(usdc.balanceOf(topVault), offered, "drawn from the route behind it");
+        assertEq(jtrsy.balanceOf(topEscrow), 300e18, "the route that cannot quote the burn was not touched");
+        assertEq(other.balanceOf(topEscrow), 0, "the route behind it was");
+    }
+
+    /// @dev Anyone can send the route underlying shares, which lift its `maxWithdraw` in instant mode without giving it
+    ///      a claim: the exit still burns, so the draw releases the pool's shares for it and the donation is no capacity.
+    function testDonatedSharesAreNotAClaim(uint128 position, uint128 donation, uint128 draw) public {
+        position = uint128(bound(position, 2, 1e24));
+        donation = uint128(bound(donation, position, 1e27));
+        draw = uint128(bound(draw, 1, position / 2));
+        _configure(_one(address(jtrsyVault)));
+        _hold(jtrsy, position);
+        basin.fund(draw);
+        jtrsy.mint(address(route), donation);
+
+        assertEq(route.available(topVault), position, "the position, not the donation");
+
+        vm.prank(topVault);
+        route.provide(topVault, draw);
+
+        assertEq(usdc.balanceOf(topVault), draw, "paid");
+        assertEq(jtrsy.balanceOf(topEscrow), position - draw, "the pool's position paid for it");
+        assertEq(jtrsy.balanceOf(address(route)), donation, "and the donation is untouched");
+    }
+
+    /// @dev While the route has a claim, the underlying's exit takes the claim path, which burns nothing and pays only up
+    ///      to the claim, so the position behind it is not drawable there and the route behind it pays the rest.
+    function testAClaimIsAllAnUnderlyingOffers() public {
+        address[] memory both = new address[](2);
+        both[0] = address(jtrsyVault);
+        both[1] = address(otherVault);
+        _configure(both);
+        _hold(jtrsy, 300e18);
+        _hold(other, 500e18);
+        basin.fund(1_000e18);
+        jtrsyVault.setClaim(50e18);
+
+        vm.prank(topVault);
+        route.provide(topVault, 200e18);
+
+        assertEq(usdc.balanceOf(topVault), 200e18, "drawn");
+        assertEq(jtrsyVault.claimOf(), 0, "the claim was taken in full");
+        assertEq(jtrsy.balanceOf(topEscrow), 300e18, "and the position behind it not at all");
+        assertEq(other.balanceOf(topEscrow), 350e18, "the route behind it paid the rest");
     }
 
     /// @dev A draw reports what it cost the pool, the underlying's exit fee: the burned shares' worth at the
@@ -797,7 +1041,7 @@ contract VaultLiquidityRouteTest is Test {
         // 100 out at a 1% fee burns 101 shares worth 101 at par: the draw cost 1
         vm.expectEmit(true, true, true, true, address(route));
         emit IVaultLiquidityRoute.VaultRouteProvided(
-            TOP_POOL, topVault, address(jtrsyVault), 100e18, 100e18, 101e18, 0, 101e18
+            TOP_POOL, topVault, address(jtrsyVault), 100e18, 100e18, 101e18, 101e18
         );
         vm.prank(topVault);
         route.provide(topVault, 100e18);
@@ -812,21 +1056,18 @@ contract VaultLiquidityRouteTest is Test {
         vm.mockCallRevert(address(jtrsyVault), abi.encodeWithSelector(UnderlyingVault.convertToAssets.selector), "");
 
         vm.expectEmit(true, true, true, true, address(route));
-        emit IVaultLiquidityRoute.VaultRouteProvided(
-            TOP_POOL, topVault, address(jtrsyVault), 100e18, 100e18, 101e18, 0, 0
-        );
+        emit IVaultLiquidityRoute.VaultRouteProvided(TOP_POOL, topVault, address(jtrsyVault), 100e18, 100e18, 101e18, 0);
         vm.prank(topVault);
         route.provide(topVault, 100e18);
     }
 
     /// @dev The route is one contract serving every pool, so what it holds at the start of a draw is
-    ///      not the drawing pool's: only what this draw released and the burn left over goes back.
+    ///      not the drawing pool's: only what this draw released is burned.
     ///      Nor does it leave the underlying an allowance over its balance once the draw is done.
-    function testADrawReturnsOnlyWhatItReleased() public {
+    function testADrawSpendsOnlyWhatItReleased() public {
         _configure(_one(address(jtrsyVault)));
         _hold(jtrsy, 300e18);
         basin.fund(1_000e18);
-        jtrsyVault.setQuoteSkew(100);
 
         // Shares on the route that this draw did not release, e.g. another pool's in flight.
         jtrsy.mint(address(route), 50e18);
@@ -835,7 +1076,7 @@ contract VaultLiquidityRouteTest is Test {
         route.provide(topVault, 100e18);
 
         assertEq(jtrsy.balanceOf(address(route)), 50e18, "what the draw did not release stays put");
-        assertEq(jtrsy.balanceOf(topEscrow), 200e18, "the escrow got back exactly its own dust");
+        assertEq(jtrsy.balanceOf(topEscrow), 200e18, "only the burn left the escrow");
         assertEq(jtrsy.allowance(address(route), address(jtrsyVault)), 0, "no allowance outlives the draw");
     }
 
@@ -911,6 +1152,46 @@ contract VaultLiquidityRouteTest is Test {
         assertEq(route.available(topVault), 0, "nothing once the route cannot take delivery");
     }
 
+    /// @dev The share token is asked about the shares a draw releases, not the whole position, so one that bounds
+    ///      a transfer's size still admits the part of the position the underlying can pay.
+    function testARouteIsAskedAboutWhatADrawReleases() public {
+        _configure(_one(address(jtrsyVault)));
+        _hold(jtrsy, 300e18);
+        basin.fund(1_000e18);
+        vm.mockCall(
+            address(jtrsyVault), abi.encodeWithSelector(UnderlyingVault.withdrawCapacity.selector), abi.encode(100e18)
+        );
+        jtrsy.setMaxTransfer(100e18);
+        assertEq(route.available(topVault), 100e18, "the part the underlying can pay, whose release passes");
+
+        vm.prank(topVault);
+        route.provide(topVault, 100e18);
+        assertEq(usdc.balanceOf(topVault), 100e18, "and a draw of it succeeds");
+        assertEq(jtrsy.balanceOf(topEscrow), 200e18, "releasing only its shares");
+
+        jtrsy.setMaxTransfer(50e18);
+        assertEq(route.available(topVault), 0, "a cap below the leg still refuses it");
+    }
+
+    /// @dev A claim draw releases no shares, so the share token is not asked about it: a route the token would refuse
+    ///      a transfer (frozen, or not a member) still draws a claim it holds on the underlying, whose payout the
+    ///      underlying's own hook gates. Its position stays undrawable.
+    function testARouteTheTokenRefusesStillDrawsItsClaim() public {
+        _configure(_one(address(jtrsyVault)));
+        _hold(jtrsy, 300e18);
+        basin.fund(1_000e18);
+        jtrsy.freeze(address(route));
+        assertEq(route.available(topVault), 0, "the position is not drawable");
+
+        jtrsyVault.setClaim(100e18);
+        assertEq(route.available(topVault), 100e18, "the claim is");
+
+        vm.prank(topVault);
+        route.provide(topVault, 100e18);
+        assertEq(usdc.balanceOf(topVault), 100e18, "the claim paid the draw");
+        assertEq(jtrsy.balanceOf(topEscrow), 300e18, "and no share left the escrow");
+    }
+
     //----------------------------------------------------------------------------------------------
     // Manager role, routes and balance measurement
     //----------------------------------------------------------------------------------------------
@@ -928,19 +1209,21 @@ contract VaultLiquidityRouteTest is Test {
         assertEq(route.available(topVault), 0, "not a manager, nothing drawable");
     }
 
-    /// @dev The routes are the pool's choice, so their number is not bounded here. Each is a share class of its own,
-    ///      with a position of its own.
+    /// @dev The routes are the pool's choice, so their number is not bounded here. Each is a pool of its own, with a
+    ///      position of its own.
     function testAnyNumberOfUnderlying() public {
         address[] memory routes = new address[](8);
         for (uint256 i; i < routes.length; i++) {
             routes[i] = address(new IsContract());
-            ShareClassId scId = ShareClassId.wrap(bytes16(uint128(i + 1)));
+            PoolId poolId = PoolId.wrap(uint64(10 + i));
             Token shareToken = new Token("S", 18);
-            _register(routes[i], JTRSY_POOL, scId, address(usdc));
-            _shareClass(JTRSY_POOL, scId, address(shareToken));
+            _register(routes[i], poolId, JTRSY_SC, address(usdc));
+            _shareClass(poolId, JTRSY_SC, address(shareToken));
             _hold(shareToken, 100e18);
             vm.mockCall(routes[i], abi.encodeWithSelector(IAsyncVault.withdrawCapacity.selector), abi.encode(100e18));
             vm.mockCall(routes[i], abi.encodeWithSelector(IERC7575.previewRedeem.selector), abi.encode(100e18));
+            vm.mockCall(routes[i], abi.encodeWithSelector(IVaultBase.instantPolicy.selector), abi.encode(address(1)));
+            vm.mockCall(routes[i], abi.encodeWithSelector(IERC7575.previewWithdraw.selector), abi.encode(100e18));
         }
         _configure(routes);
 
@@ -954,10 +1237,10 @@ contract VaultLiquidityRouteTest is Test {
     ///      the capacity read of the vault routing to it.
     function testAnUnderlyingQuotingTheMaximumDoesNotOverflowTheSum() public {
         address maxed = address(new MaxQuotingUnderlying());
-        ShareClassId maxedSc = ShareClassId.wrap(bytes16("maxed"));
+        PoolId maxedPool = PoolId.wrap(4);
         Token maxedShare = new Token("M", 18);
-        _register(maxed, JTRSY_POOL, maxedSc, address(usdc));
-        _shareClass(JTRSY_POOL, maxedSc, address(maxedShare));
+        _register(maxed, maxedPool, JTRSY_SC, address(usdc));
+        _shareClass(maxedPool, JTRSY_SC, address(maxedShare));
         _hold(maxedShare, 400e18);
         address[] memory both = new address[](2);
         both[0] = address(jtrsyVault);
@@ -1007,6 +1290,22 @@ contract VaultLiquidityRouteTest is Test {
         vm.prank(envoy);
         vm.expectRevert(IVaultLiquidityRoute.DuplicateRoute.selector);
         route.fromHub(TOP_POOL, _routesPayload(parallel));
+    }
+
+    /// @dev A draw reads every leg's quote before the first exit runs, and two share classes of one pool share its
+    ///      escrow and instant policy, so one leg's exit could move the other's quote.
+    function testTwoShareClassesOfOnePoolAreRefused() public {
+        address senior = makeAddr("jtrsySenior");
+        _register(senior, JTRSY_POOL, OTHER_SC, address(usdc));
+        _consent(address(jtrsyVault), true);
+        _consent(senior, true);
+        address[] memory tranches = new address[](2);
+        tranches[0] = address(jtrsyVault);
+        tranches[1] = senior;
+
+        vm.prank(envoy);
+        vm.expectRevert(IVaultLiquidityRoute.DuplicateRoute.selector);
+        route.fromHub(TOP_POOL, _routesPayload(tranches));
     }
 
     function testTheVaultCannotRouteToItself() public {

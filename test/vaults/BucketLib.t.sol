@@ -426,6 +426,90 @@ contract BucketLibTest is Test {
         assertTrue(done, "fully settled -> contribution cleaned up");
     }
 
+    /// @dev A fold of a deposit slice with assets but no shares credits nothing and keeps the assets pending, so the
+    ///      fill that brings the slice its first share credits them with it: the fold's timing moves nothing.
+    function testAFoldBeforeTheFirstShareKeepsTheAssetsForIt() public {
+        h.contribute(LID, alice, true, 2);
+        h.contribute(LID, bob, true, 1_998);
+        h.flush(LID);
+
+        h.settle(LID, 1_000, 999, 0);
+        (uint128 assets, uint128 shares,,,) = h.fold(LID, alice);
+        assertEq(assets + shares, 0, "1 asset and 0 shares credit nothing");
+        assertEq(h.pendingOf(LID, alice), 2, "the asset stays pending");
+        assertEq(h.pendingTotal(alice, true), 2, "in the side's total too");
+
+        h.settle(LID, 2, 2, 0);
+        h.remember(LID, alice);
+        UnfoldedState memory u = h.unfoldedOf(alice);
+        assertEq(u.depositAssets, 1, "the view counts the first fill's asset");
+        assertEq(u.depositShares, 1, "with the second fill's share");
+        (assets, shares,,,) = h.fold(LID, alice);
+        assertEq(assets, 1, "the fold credits the first fill's asset");
+        assertEq(shares, 1, "with the share");
+        assertEq(h.ledger().depositAssets, 1, "on the ledger");
+        assertEq(h.pendingOf(LID, alice), 1, "what is left of the 2");
+    }
+
+    /// @dev The redeem-side mirror: shares settled for no assets wait for the fill that pays them.
+    function testAFoldBeforeTheFirstAssetKeepsTheSharesForIt() public {
+        h.contribute(LID, alice, false, 2);
+        h.contribute(LID, bob, false, 1_998);
+        h.flush(LID);
+
+        h.settleRedeem(LID, 999, 1_000);
+        h.fold(LID, alice);
+        assertEq(h.pendingOf(LID, alice), 2, "the share stays pending");
+
+        h.settleRedeem(LID, 2, 2);
+        (uint128 assets, uint128 shares,,,) = h.fold(LID, alice);
+        assertEq(assets, 1, "the fold credits the asset");
+        assertEq(shares, 1, "with the first fill's share");
+        assertEq(h.ledger().redeemShares, 1, "on the ledger");
+    }
+
+    /// @dev Once a fold has credited a share, a later fill that adds assets but no share still credits them: the fold
+    ///      between the fills leaves the ledger where a single fold at the end would.
+    function testAFoldAfterTheFirstShareStillCreditsLaterAssets() public {
+        h.contribute(LID, alice, true, 2);
+        h.contribute(LID, bob, true, 1_998);
+        h.flush(LID);
+
+        // 0 assets and 1 share of the 999 for 1,000
+        h.settle(LID, 999, 1_000, 0);
+        (uint128 assets, uint128 shares,,,) = h.fold(LID, alice);
+        assertEq(shares, 1, "the share is credited");
+        assertEq(assets, 0, "with no assets yet");
+
+        // The slice is now 2 assets and still 1 share, and the bucket is spent
+        h.settle(LID, 1_001, 999, 0);
+        bool done;
+        (assets, shares,,, done) = h.fold(LID, alice);
+        assertTrue(done, "spent");
+        assertEq(assets, 2, "the later assets are credited");
+        assertEq(shares, 0, "beside no new share");
+        assertEq(h.ledger().depositAssets, 2, "the ledger holds both fills' assets");
+        assertEq(h.ledger().depositShares, 1, "against the one share");
+    }
+
+    /// @dev The redeem-side mirror: shares a later fill adds for no new asset are credited beside the asset already
+    ///      paid.
+    function testAFoldAfterTheFirstAssetStillCreditsLaterShares() public {
+        h.contribute(LID, alice, false, 2);
+        h.contribute(LID, bob, false, 1_998);
+        h.flush(LID);
+
+        h.settleRedeem(LID, 1_000, 999);
+        h.fold(LID, alice);
+        assertEq(h.ledger().redeemAssets, 1, "the asset is credited");
+        assertEq(h.ledger().redeemShares, 0, "for no shares yet");
+
+        h.settleRedeem(LID, 999, 1_001);
+        h.fold(LID, alice);
+        assertEq(h.ledger().redeemAssets, 1, "the one asset");
+        assertEq(h.ledger().redeemShares, 2, "paid for both shares");
+    }
+
     /// @dev A settlement may only land on a bucket that is closed to new contributors. Without the
     ///      guard, a contributor joining after a settlement grows the denominator under an earlier
     ///      contributor whose folded snapshot was taken against the smaller one: their slice shrinks
@@ -1062,7 +1146,7 @@ contract BucketLibTest is Test {
         h.settleRedeem(1, 25, 50);
     }
 
-    /// @dev A transfer moves only the unsettled remainder, so a deferred fold holds it: moving the contribution would
+    /// @dev A transfer moves only what is still pending, so a deferred fold holds it: moving the contribution would
     ///      carry the sender's settled slice to the recipient. Once the fold goes through, it moves.
     function testATransferWaitsForADeferredFold() public {
         h.contribute(LID, alice, false, 1_000);

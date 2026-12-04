@@ -34,7 +34,7 @@ src/
 - **[`core/hub`](./core/hub)** - Hub module for centralized pool management, accounting, holdings, share class management, and registry
 - **[`core/spoke`](./core/spoke)** - Spoke module for local pool operations, balance sheets, vault registration (`SpokeRegistry`), and pool escrows
 - **[`core/messaging`](./core/messaging)** - Message serialization, dispatching, and processing for cross-chain communication
-- **[`token`](./token)** - `ShareToken` (ERC20 + ERC1404), `ShareTokenRegistrar`, and the transfer restriction hook under `token/hooks` (`ShareTokenHook`, deployed as one of the four `HookPolicies` presets)
+- **[`token`](./token)** - `ShareToken` (ERC20 + ERC1404), `ShareTokenRegistrar`, and the transfer restriction hook under `token/hooks` (`ShareTokenHook`, deployed as one of the `HookPolicies` presets)
 - **[`adapters`](./adapters)** - Cross-chain messaging adapters integrating with LayerZero, Axelar, Chainlink, and Hyperlane
 - **[`admin`](./admin)** - Protocol governance with Root, ProtocolGuardian, and OpsGuardian, plus the `GasService`
 - **[`hooks`](./hooks)** - Accounting hooks (`NAVManager`, `SimplePriceManager`) and the bridge circuit breaker

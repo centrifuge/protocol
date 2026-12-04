@@ -42,7 +42,7 @@ contract VaultActionPolicyTest is Test {
     address receiver = makeAddr("receiver");
     address endorsed = makeAddr("endorsed");
 
-    function _deploy(uint8 policy) internal returns (ShareTokenHook) {
+    function _deploy(uint16 policy) internal returns (ShareTokenHook) {
         // Only root, spokeRegistry, deployer and escrowProvider matter here.
         return new ShareTokenHook(
             address(root),
@@ -250,9 +250,8 @@ contract VaultActionPolicyTest is Test {
     }
 
     // --- Ordering: FreezeOnly allows a superset of RedemptionRestrictions, which allows a superset of
-    //     both FullRestrictions and FreelyTransferable. The last two are not ordered: Full gates who
-    //     may hold, Freely who may exit, so they differ on the redeem claim (and the instant redemption
-    //     that includes it) and agree elsewhere. ---
+    //     both FullRestrictions and FreelyTransferable, which agree on every vault action, and FullRestrictions
+    //     allows a superset of DepositOnly. ---
 
     function _setStatus(address user, uint8 status) internal {
         status = status % 7;
@@ -297,7 +296,9 @@ contract VaultActionPolicyTest is Test {
         bool redemption = _deploy(HookPolicies.redemptionRestrictions()).checkAction(address(share), action);
         bool full = _deploy(HookPolicies.fullRestrictions()).checkAction(address(share), action);
         bool freely = _deploy(HookPolicies.freelyTransferable()).checkAction(address(share), action);
+        bool depositOnly = _deploy(HookPolicies.depositOnly()).checkAction(address(share), action);
 
+        if (depositOnly) assertTrue(full, "DepositOnly allowed what FullRestrictions blocks");
         if (redemption) assertTrue(freezeOnly, "RedemptionRestrictions allowed what FreezeOnly blocks");
         if (full) assertTrue(redemption, "FullRestrictions allowed what RedemptionRestrictions blocks");
         if (freely) assertTrue(redemption, "FreelyTransferable allowed what RedemptionRestrictions blocks");
@@ -315,11 +316,12 @@ contract VaultActionPolicyTest is Test {
         _setStatus(controller_, controllerStatus);
         if (receiver_ != controller_) _setStatus(receiver_, receiverStatus);
 
-        uint8[4] memory flavors = [
+        uint16[5] memory flavors = [
             HookPolicies.freezeOnly(),
             HookPolicies.redemptionRestrictions(),
             HookPolicies.fullRestrictions(),
-            HookPolicies.freelyTransferable()
+            HookPolicies.freelyTransferable(),
+            HookPolicies.depositOnly()
         ];
         for (uint256 i; i < flavors.length; i++) {
             ShareTokenHook hook = _deploy(flavors[i]);
@@ -426,11 +428,12 @@ contract VaultActionPolicyTest is Test {
     ///      back to itself under every flavor. Only a freeze refuses it; the vault asks it only of a refund back to
     ///      the controller itself, and a refund to another receiver is a claim.
     function testRefundClaimNeedsOnlyAnUnfrozenController() public {
-        uint8[4] memory flavors = [
+        uint16[5] memory flavors = [
             HookPolicies.freezeOnly(),
             HookPolicies.redemptionRestrictions(),
             HookPolicies.freelyTransferable(),
-            HookPolicies.fullRestrictions()
+            HookPolicies.fullRestrictions(),
+            HookPolicies.depositOnly()
         ];
         for (uint256 i; i < flavors.length; i++) {
             ShareTokenHook hook = _deploy(flavors[i]);
@@ -453,8 +456,9 @@ contract VaultActionPolicyTest is Test {
         }
     }
 
-    function testARefundAsksNoMembershipEvenWithItsMaskBitSet() public {
-        ShareTokenHook hook = _deploy(type(uint8).max);
+    /// @dev A refund has no field, so even the empty mask, which admits nobody to any other role, lets it through.
+    function testARefundPassesEvenWhenEveryRoleAdmitsNobody() public {
+        ShareTokenHook hook = _deploy(0);
         share.setHookData(controller, bytes16(0));
 
         assertTrue(

@@ -341,14 +341,6 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         _ok("vault_claimPastMax");
     }
 
-    /// @dev A manager reserving past the escrow's total (legal: reserving ahead of arrival) leaves no
-    ///      unreserved balance, and `withdrawReserved` releases a claim only out of that, so payouts wait
-    ///      for the manager to fund the escrow or unreserve. Liveness is asserted outside that state.
-    function _overReserved() internal view returns (bool) {
-        (uint128 total, uint128 reserved) = _escrow(poolA).holding(scA, address(usdc), 0);
-        return reserved > total;
-    }
-
     function _claimDeposit(IAsyncVault vault, address actor, uint256 amount, bool byShares, bool mustSucceed)
         internal
         siblingsUntouched(vault)
@@ -477,8 +469,9 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
     }
 
     /// @dev A claimant's previews are the claim: for an account with something to claim, `preview*` quotes what the
-    ///      2-argument call then pays, in the unit it returns. `kind` picks the function: deposit, mint, redeem or
-    ///      withdraw.
+    ///      2-argument call then pays, in the unit it returns. On a fully-async vault (no instant policy) they refuse
+    ///      every caller instead, the claimant included, as ERC-7540 has such a vault do. `kind` picks the function:
+    ///      deposit, mint, redeem or withdraw.
     function vault_previewIsTheClaim(uint256 actorSeed, uint256 vaultSeed, uint256 amount, uint8 kind)
         public
         updateGhosts(OpType.USER)
@@ -503,8 +496,12 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         (bool success, bytes memory ret) = _callAs(actor, address(vault), data);
         if (!success) return _reverted("vault_previewIsTheClaim");
 
-        t(quoted, "a claimant's preview refused a claim that went through");
-        eq(abi.decode(ret, (uint256)), quote, "a claimant's preview differed from the claim");
+        if (address(vault.instantPolicy()) == address(0)) {
+            t(!quoted, "a fully-async vault quoted a claimant");
+        } else {
+            t(quoted, "a claimant's preview refused a claim that went through");
+            eq(abi.decode(ret, (uint256)), quote, "a claimant's preview differed from the claim");
+        }
         _countClaimed(address(vault), actor, sharesBefore, assetsBefore);
         _ok("vault_previewIsTheClaim");
     }

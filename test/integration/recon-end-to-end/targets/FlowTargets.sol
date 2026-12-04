@@ -17,7 +17,11 @@ import {OpType} from "../BeforeAfter.sol";
 ///         ghost updates are the same, and a full claim after a settlement is asserted to go through.
 ///         Time only moves to close a per-period window, which moves no price.
 abstract contract FlowTargets is VaultTargets, HubTargets {
+    /// @dev The vault whose windows run under a notice.
     uint8 internal constant PER_PERIOD_VAULT = 1;
+
+    /// @dev The most windows of one side of `PER_PERIOD_VAULT` seen open at once with requests in them.
+    uint256 internal ghost_widestNotice;
 
     /// @dev Deposit request, settled in full or in part, then claimed in full or in part.
     function flow_deposit(uint256 actorSeed, uint256 vaultSeed, uint256 amount, uint256 fillSeed)
@@ -106,6 +110,26 @@ abstract contract FlowTargets is VaultTargets, HubTargets {
         _flowEnd("flow_sharedWindow", claimed);
     }
 
+    /// @dev A keeper sends every closed window of `PER_PERIOD_VAULT` that still holds requests. Under a notice a new
+    ///      window does not send the one before, which may still be open, so a closed one waits for a keeper; each must
+    ///      go through.
+    function keeper_flushNoticeWindows() public updateGhosts(OpType.USER) {
+        address vault = address(vaults[PER_PERIOD_VAULT]);
+        if (vaultRevoked[vault] || vaultUnlinked[vault]) return;
+        uint256[2] memory open;
+        for (uint256 i; i < reqs.length; i++) {
+            Req memory r = reqs[i];
+            if (r.vault != PER_PERIOD_VAULT || vaults[PER_PERIOD_VAULT].bucket(uint96(r.requestId)).queued == 0) {
+                continue;
+            }
+            if (_isClosed(r)) t(_flush(r), "a closed notice window could not be flushed");
+            else open[r.isDeposit ? 0 : 1]++;
+        }
+        uint256 widest = open[0] > open[1] ? open[0] : open[1];
+        if (widest > ghost_widestNotice) ghost_widestNotice = widest;
+        _ok("keeper_flushNoticeWindows");
+    }
+
     //----------------------------------------------------------------------------------------------
     // Steps
     //----------------------------------------------------------------------------------------------
@@ -126,11 +150,19 @@ abstract contract FlowTargets is VaultTargets, HubTargets {
         return _fulfill(r, part ? uint128(between(fillSeed, dust, outstanding - dust)) : outstanding);
     }
 
-    /// @dev A per-period window is closed by moving to the next one; the other policies flush on request.
+    /// @dev A per-period window is closed by moving past its end; the other policies flush on request.
     function _flushQueued(Req memory r) internal returns (bool) {
         if (vaults[r.vault].bucket(uint96(r.requestId)).queued == 0) return true;
-        if (!_isClosed(r)) vm.warp((block.timestamp / PERIOD + 1) * PERIOD);
+        _closeWindow(r);
         return _flush(r);
+    }
+
+    /// @dev Moves to the next hour until the request's window has closed. A notice puts a request up to two windows
+    ///      ahead, and an offset moves each close past the hour, so one move is not always enough.
+    function _closeWindow(Req memory r) internal {
+        for (uint256 i; i < 4 && !_isClosed(r); i++) {
+            vm.warp((block.timestamp / PERIOD + 1) * PERIOD);
+        }
     }
 
     /// @dev Claims what the controller's ledger holds on each side: in full, which must go through, or for
@@ -147,15 +179,32 @@ abstract contract FlowTargets is VaultTargets, HubTargets {
         returns (bool)
     {
         uint256 converted = seed % 4 != 0 ? 0 : isDeposit ? vault.maxDeposit(actor) : vault.maxRedeem(actor);
-        if (converted == 0) {
+        uint256 filled = converted == 0 ? 0 : _filledSide(vault, actor, converted, isDeposit);
+        if (filled == 0) {
             return
                 isDeposit ? _claimDeposit(vault, actor, max, true, true) : _claimRedeem(vault, actor, max, false, true);
         }
-        uint256 amount = between(seed, 1, converted);
+        // At least what converts to one unit of the filled side, or the part claim buys nothing and reverts. `max`
+        // also counts the refunds, which the claim does not convert against
+        uint256 amount = between(seed, (converted + filled - 1) / filled, converted);
         return
             isDeposit
                 ? _claimDeposit(vault, actor, amount, false, false)
                 : _claimRedeem(vault, actor, amount, true, false);
+    }
+
+    /// @dev The filled side of the controller's ledger, without its refunds: what claiming all of `converted` pays,
+    ///      as the controller's own preview quotes it. A fully-async vault quotes no one, so there it is read off the
+    ///      ledger, refunds included: the lower bound it gives can then buy nothing, and that part claim reverts.
+    function _filledSide(IAsyncVault vault, address actor, uint256 converted, bool isDeposit)
+        internal
+        returns (uint256)
+    {
+        if (address(vault.instantPolicy()) == address(0)) {
+            return isDeposit ? vault.claimableMint(actor) : vault.claimableWithdraw(actor);
+        }
+        vm.prank(actor);
+        return isDeposit ? vault.previewDeposit(converted) : vault.previewRedeem(converted);
     }
 
     function _foldOne(uint8 v, uint96 localId, address controller) internal {

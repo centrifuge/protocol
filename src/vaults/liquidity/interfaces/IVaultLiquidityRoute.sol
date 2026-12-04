@@ -20,20 +20,26 @@ interface IVaultLiquidityRoute is ILiquidityRoute, IManagerCallFromHub, IRecover
         Consent
     }
 
+    /// @notice One underlying's part of a draw: the `assets` asked of it and the `shares` of `shareToken` released
+    ///         for it, which it burns in full, against the route's balance of that token before the release.
+    struct Leg {
+        address shareToken;
+        uint128 assets;
+        uint128 shares;
+        uint256 sharesBefore;
+    }
+
     event SetRoutes(PoolId indexed poolId, address indexed vault, address[] underlying);
     /// @notice `underlying`'s pool, `poolId`, allowed or stopped routing from `vault`, a vault of another pool.
     event SetConsent(PoolId indexed poolId, address indexed vault, address indexed underlying, bool allowed);
 
     /// @notice `assets` were asked of `underlying` for `vault`, and `received` arrived, which is at least that.
-    ///         `shares` is the amount `previewWithdraw` quoted for them, which the draw releases from the escrow;
-    ///         `residualShares` of it came back unburned and were re-noted to the escrow, so the shares burned are
-    ///         `shares - residualShares`. `value` is what those burned shares were worth at the underlying's own price
+    ///         `shares` is the amount `previewWithdraw` quoted for them, which the draw releases from the escrow and
+    ///         the underlying burns in full, or zero where the route's own claim on the underlying paid the draw.
+    ///         `value` is what those burned shares were worth at the underlying's own price
     ///         (`convertToAssets`, before its exit fee), or zero where it gave no price, so the draw cost the pool
     ///         `value - received`: the underlying's fee and rounding, or a gain where it is negative. Reported, not
-    ///         used. A draw can be larger than the exit that made it: an exit drawing from the route also draws what
-    ///         a manager reserved beyond the escrow's total, which the escrow needs covered before it pays anyone, so
-    ///         the cost of that part is the pool's. An instant policy pricing its exit fee from this event spreads
-    ///         that cost over exits rather than charging it to the one exit that drew it.
+    ///         used.
     event VaultRouteProvided(
         PoolId indexed poolId,
         address indexed vault,
@@ -41,7 +47,6 @@ interface IVaultLiquidityRoute is ILiquidityRoute, IManagerCallFromHub, IRecover
         uint128 assets,
         uint256 received,
         uint256 shares,
-        uint256 residualShares,
         uint256 value
     );
 
@@ -57,8 +62,7 @@ interface IVaultLiquidityRoute is ILiquidityRoute, IManagerCallFromHub, IRecover
     /// @notice A vault cannot route through itself.
     error SelfRoute();
 
-    /// @notice The list names an underlying vault twice, or two vaults on one share class, whose position it would count
-    ///         twice.
+    /// @notice The list names two underlying vaults of one pool.
     error DuplicateRoute();
 
     /// @notice The vault is not one of the configuring pool's vaults.
@@ -70,6 +74,9 @@ interface IVaultLiquidityRoute is ILiquidityRoute, IManagerCallFromHub, IRecover
     /// @notice An underlying takes a different asset than the vault.
     error AssetMismatch();
 
+    /// @notice An underlying has no instant policy, so it has no instant lane to draw on and its previews revert.
+    error NoInstantLane();
+
     /// @notice Configuration takes no native value.
     error UnexpectedValue();
 
@@ -79,7 +86,7 @@ interface IVaultLiquidityRoute is ILiquidityRoute, IManagerCallFromHub, IRecover
     /// @notice The routes could not raise the full amount asked for.
     error InsufficientLiquidity();
 
-    /// @notice An underlying returned more of its shares than the draw released to it.
+    /// @notice An underlying left some of the shares the draw released to it unburned, or pushed more back.
     error ExcessShares();
 
     /// @notice An underlying took more of the route's shares than the draw released to it.
@@ -92,6 +99,8 @@ interface IVaultLiquidityRoute is ILiquidityRoute, IManagerCallFromHub, IRecover
 
     /// @notice Whether the pool of `underlying` lets `vault` draw on it through this route. The route is one
     ///         caller for every pool, so the underlying cannot tell them apart: this is its consent, set through
-    ///         the Envoy (`fromHub`, kind `Consent`) by the underlying's own pool.
+    ///         the Envoy (`fromHub`, kind `Consent`) by the underlying's own pool, which consents only while its
+    ///         instant policy never rebates a redemption: `previewWithdraw` drops a rebate, so the route would release
+    ///         more shares than the exit burns and every draw would revert `ExcessShares` while `available` counts it.
     function isConsented(address underlying, address vault) external view returns (bool);
 }

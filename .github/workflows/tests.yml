@@ -70,6 +70,19 @@ jobs:
           FOUNDRY_PROFILE: ci
           SLOW_INVARIANTS: "^(BucketLib|BucketHorizon|BucketLibExtreme)InvariantsTest$|^StatefulInvariant$"
 
+      # The recon suite derives every amount from two decimals constants, so a raw amount written for the default
+      # (6-decimal asset, 18-decimal share) passes there and breaks other profiles. Rerun it with the finer unit on the
+      # asset side; the grep fails the step if the rewrite stopped matching
+      - name: Run recon end-to-end at 18/6 decimals
+        if: steps.inputs.outputs.changed == 'true'
+        run: |
+          SETUP=test/integration/recon-end-to-end/Setup.sol
+          sed -i -E 's/SHARE_DECIMALS = [0-9]+;/SHARE_DECIMALS = 6;/; s/USDC_DECIMALS = [0-9]+;/USDC_DECIMALS = 18;/' "$SETUP"
+          grep -q 'SHARE_DECIMALS = 6;' "$SETUP" && grep -q 'USDC_DECIMALS = 18;' "$SETUP"
+          forge test --deny warnings --match-path 'test/integration/recon-end-to-end/*' --nmc '^StatefulInvariant$'
+        env:
+          FOUNDRY_PROFILE: ci
+
   coverage:
     # Disabled: on the standard hosted runner every run since early July 2026 died mid-coverage with
     # "The hosted runner lost communication with the server ... starves it for CPU/Memory", i.e. the

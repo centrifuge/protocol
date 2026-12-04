@@ -243,8 +243,9 @@ abstract contract OrderIndependenceTargets is GapTargets, ProRataTargets, ExitTa
         );
     }
 
-    function _nextPeriod() internal {
-        vm.warp((block.timestamp / PERIOD + 1) * PERIOD);
+    /// @dev Closes the window of `r`, so a request after it lands in a later window.
+    function _nextPeriod(Req memory r) internal {
+        _closeWindow(r);
     }
 
     /// @dev Both windows are flushed, in full at the hub, and filled: each in one fill or a part and the rest, by seed.
@@ -283,9 +284,9 @@ abstract contract OrderIndependenceTargets is GapTargets, ProRataTargets, ExitTa
 
     function _orderFoldClaim(Order memory s, uint8 variant) internal returns (bool, uint256[] memory figures) {
         if (!_orderRequests(s, 0)) return (false, figures);
-        _nextPeriod();
+        _nextPeriod(s.r[0]);
         if (!_orderRequests(s, 1) || s.r[0].requestId == s.r[1].requestId) return (false, figures);
-        _nextPeriod();
+        _nextPeriod(s.r[1]);
         if (!_orderFill(s, 2) || !_orderCanClaim(s)) return (false, figures);
 
         for (uint256 i; i < s.n; i++) {
@@ -362,7 +363,7 @@ abstract contract OrderIndependenceTargets is GapTargets, ProRataTargets, ExitTa
     function _orderFlushTiming(Order memory s, uint8 variant) internal returns (bool, uint256[] memory figures) {
         bool next = s.seed / 11 % 2 == 1;
         if (!_orderRequests(s, 0)) return (false, figures);
-        _nextPeriod();
+        _nextPeriod(s.r[0]);
         if (variant == 0 && !_orderFlushBy(s, OUTSIDER)) return (false, figures);
         if (variant == 1 && !_orderFlushBy(s, s.who[0])) return (false, figures);
         if (variant == 2 && !next) {
@@ -373,7 +374,7 @@ abstract contract OrderIndependenceTargets is GapTargets, ProRataTargets, ExitTa
         if (next) {
             if (!_orderRequests(s, 1) || s.r[0].requestId == s.r[1].requestId) return (false, figures);
             windows = 2;
-            _nextPeriod();
+            _nextPeriod(s.r[1]);
         }
         if (!_orderFill(s, windows)) return (false, figures);
         if (s.vault.bucket(uint96(s.r[0].requestId)).queued != 0) return (false, figures);
@@ -430,6 +431,10 @@ abstract contract OrderIndependenceTargets is GapTargets, ProRataTargets, ExitTa
     //----------------------------------------------------------------------------------------------
 
     function _afterPolicySwap(uint256 seed, uint256 swapSeed) internal returns (Rescue memory) {
+        return _afterPolicySwap(seed, swapSeed, EXIT_GAS_BUDGET);
+    }
+
+    function _afterPolicySwap(uint256 seed, uint256 swapSeed, uint256 budget) internal returns (Rescue memory) {
         // The seed is added to indices, so one at the top of the range is kept clear of the overflow
         seed %= 2 ** 128;
         bytes32 before = _openRequestsFingerprint(seed);
@@ -438,7 +443,7 @@ abstract contract OrderIndependenceTargets is GapTargets, ProRataTargets, ExitTa
             _openRequestsFingerprint(seed) == before,
             "a policy change moved what an open request reads or what a bucket holds"
         );
-        return _everyoneCanLeave(seed);
+        return _everyoneCanLeave(seed, budget);
     }
 
     /// @dev The instant lane re-termed on one instant vault (fees, whether redemptions are open, gates, the reserve),

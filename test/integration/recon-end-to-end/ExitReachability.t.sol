@@ -46,7 +46,7 @@ contract ExitReachability is FoundryHarness {
         _assertNoFailures();
 
         uint256 g0 = gasleft();
-        Rescue memory s = _everyoneCanLeave(3);
+        Rescue memory s = _everyoneCanLeave(3, type(uint256).max);
         console.log("rescue gas", g0 - gasleft());
         console.log("incomplete", s.incomplete ? 1 : 0);
         _assertNoFailures();
@@ -68,9 +68,10 @@ contract ExitReachability is FoundryHarness {
     ///      a dust deposit converts to nothing.
     function testExit_cancelsWhatCannotBeFilled() public {
         hub_setFee(uint16(9_999), true);
-        vault_requestDeposit(0, 0, 0, 2 * DUST_ASSETS);
+        // Under 10_000 of the smallest asset amount worth a share unit, so 0.01% of it buys none
+        vault_requestDeposit(0, 0, 0, 2_000 * (ONE_ASSET > ONE_SHARE ? ONE_ASSET / ONE_SHARE : 1));
         vault_requestDeposit(1, 1, 0, 5 * ONE_ASSET);
-        Rescue memory s = _everyoneCanLeave(0);
+        Rescue memory s = _everyoneCanLeave(0, type(uint256).max);
         _assertNoFailures();
         assertGt(s.cancelled, 0, "no order was cancelled");
         assertTrue(s.completed, "the rescue did not reach the end state");

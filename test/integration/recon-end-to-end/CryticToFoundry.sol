@@ -314,10 +314,10 @@ contract CryticToFoundry is FoundryHarness {
 
         // A price that divides nothing evenly, so the split claims round
         hub_updateSharePrice(1_370_000_000_000_000_007, 2);
-        vault_requestDeposit(0, 0, 0, 900 * ONE_ASSET + 7);
+        vault_requestDeposit(0, 0, 2, 900 * ONE_ASSET + 7);
         hub_fulfill(0, 0, true);
-        vault_splitClaim(0, 0, 100 * ONE_ASSET + 3, 200 * ONE_ASSET + 1, 0);
-        vault_splitClaim(0, 0, 3 * ONE_SHARE, 5 * ONE_SHARE, 2);
+        vault_splitClaim(0, 2, 100 * ONE_ASSET + 3, 200 * ONE_ASSET + 1, 0);
+        vault_splitClaim(0, 2, 3 * ONE_SHARE, 5 * ONE_SHARE, 2);
         assertEq(ok["vault_splitClaim"], 2, "unreachable: vault_splitClaim");
         assertProperties();
     }
@@ -1087,7 +1087,7 @@ contract CryticToFoundry is FoundryHarness {
         oracle_stale(616852763459594341424692153359936921199574846059115840237170536);
         oracle_refresh();
         hub_setFee(56792, true);
-        vault_instantDeposit(84872, true, 247496, true);
+        vault_instantDeposit(84872, true, 247_496 * ONE_ASSET / 1e6, true);
         hub_installPolicy();
         hub_setSponsors(840411394288649234725666, 47, true);
         oracle_setPaused(117656);
@@ -1118,7 +1118,7 @@ contract CryticToFoundry is FoundryHarness {
 
     /// @dev Shrunk from a campaign: a manager reserving past the escrow's total left the unreserved balance at zero,
     ///      so the assets the route drew in were absorbed by the reservation and a redemption at the reported
-    ///      `maxRedeem` reverted. The route's capacity is now net of what is reserved beyond the escrow's total.
+    ///      `maxRedeem` reverted. The route now adds no capacity while the escrow is reserved beyond its total.
     function testAnOverReservedEscrowDoesNotInflateTheRedeemCapacity() public {
         vault_instantDeposit(4703, true, 9511, true);
         balanceSheet_reserve(
@@ -1136,8 +1136,8 @@ contract CryticToFoundry is FoundryHarness {
     }
 
     /// @dev A manager reserving past the escrow's total holds back a fulfilled redemption's claim, since
-    ///      `withdrawReserved` pays only out of the unreserved balance. Shrunk from a campaign; it is why
-    ///      `vault_claimMax` asserts liveness only outside over-reservation.
+    ///      `withdrawReserved` pays only out of the unreserved balance, and the redeem `max*` say so by reading zero.
+    ///      Shrunk from a campaign.
     function testOverReservationHoldsBackRedeemClaims() public {
         vault_requestDeposit(0, 0, 0, 1_000 * ONE_ASSET);
         hub_fulfill(0, 0, true);
@@ -1147,9 +1147,16 @@ contract CryticToFoundry is FoundryHarness {
 
         balanceSheet_reserve(0, 0, true);
         assertTrue(_overReserved(), "not over-reserved");
+        assertGt(vaults[0].claimableRedeemRequest(0, actors[0]), 0, "nothing to claim");
+        assertEq(
+            vaults[0].maxWithdraw(actors[0]) + vaults[0].maxRedeem(actors[0]), 0, "a claim offered while over-reserved"
+        );
+        uint256 claimable = vaults[0].claimableRedeemRequest(0, actors[0]);
+        vm.prank(actors[0]);
+        vm.expectRevert();
+        vaults[0].redeem(claimable, actors[0], actors[0]);
         vault_claimMax(0, 0, false);
         assertEq(ok["vault_claimMaxRedeem"], 0, "the claim went through");
-        assertEq(reverted["vault_claimMaxRedeem"], 1, "the claim was not attempted");
 
         balanceSheet_unreserve(0, type(uint128).max);
         vault_claimMax(0, 0, false);
@@ -1165,7 +1172,8 @@ contract CryticToFoundry is FoundryHarness {
         vault_instantDeposit(1, false, 18_283 * ONE_ASSET, false);
         vault_requestRedeem(0, 0, 1, 37_725_275_122_348_202_705 * ONE_SHARE / 1e18);
         vault_requestRedeem(1, 1, 1, 11_002 * ONE_SHARE / 1e18 + 1);
-        hub_warp(2 hours);
+        // Past the end of a window a redemption's notice can put up to two and a half hours ahead
+        hub_warp(3 hours);
         vault_flush(0);
         hub_fulfill(0, 764, false);
         assertEq(ok["vault_requestRedeem"], 2, "both redemptions joined the window");
@@ -1595,6 +1603,55 @@ contract CryticToFoundry is FoundryHarness {
         router_nonMemberBridgeRefused(0, 100 * ONE_ASSET, true);
         _assertNoFailures();
         assertEq(ok["router_nonMemberBridgeRefused"], 2, "unreachable: router_nonMemberBridgeRefused");
+        assertProperties();
+    }
+
+    /// @dev Four redemptions of one controller into the per-period vault, whose horizon holds three windows, then a
+    ///      claim that must take every settled position in.
+    function testReconClaimFoldsTheHorizonRepro() public {
+        hook_cappedInstantDeposit(0, false, 4001192987159646);
+        flow_claimFoldsTheHorizon(0, 0, 0, 0, 1, false);
+        _assertNoFailures();
+        assertGt(ok["flow_claimFoldsTheHorizon"], 0, "unreachable: flow_claimFoldsTheHorizon");
+        assertProperties();
+    }
+
+    /// @dev The previews are probed at one unit of each side after the holding is repriced: a probe written as a raw
+    ///      number of units is a different amount at other decimals, and can be refused for its size alone.
+    function testReconPreviewsAfterARepriceRepro() public {
+        hub_updateHoldingValue(3, 1);
+        property_previewsFollowTheLane();
+        _assertNoFailures();
+        assertProperties();
+    }
+
+    /// @dev The deposit cycle under a paused oracle part-claims a ledger that also holds refunded shares: the claim
+    ///      converts against the filled shares alone, so the smallest part must buy a share of those.
+    function testReconPauseRoundTripAt186Repro() public {
+        flow_sharedProRataAcrossPrice(0, 0, 0, 0, true);
+        vault_requestRedeem(0, 0, 0, 0);
+        hub_cancel(0, 0, false);
+        oracle_pauseRoundTrip(0, 0, 0);
+        _assertNoFailures();
+        assertGt(ok["async_onInvalidPrice"], 0, "unreachable: async_onInvalidPrice");
+        assertProperties();
+    }
+
+    /// @dev An underlying that reports the largest liquidity makes the capacity view price the holder's whole balance,
+    ///      which at 18-decimal assets and this price is worth more than `uint128` holds: an accepted revert.
+    function testReconHostileUnderlyingAt186Repro() public {
+        flow_conserved(
+            9476019472124039467893804749197933908662, 0, 901922874813701857959908169666380002321465249913, 0, true
+        );
+        bsm_investInUnderlying(1020915294780);
+        hub_updateHoldingValue(0, 1);
+        hub_updateSharePrice(763910224930338065133, 1);
+        route_hostileUnderlying(3041214529383861899377066263420784, 0, 2);
+        _assertNoFailures();
+        assertGt(ok["route_hostileUnderlying"], 0, "unreachable: route_hostileUnderlying");
+        if (USDC_DECIMALS > SHARE_DECIMALS) {
+            assertGt(ok["route_hostileBalancePastUint128"], 0, "unreachable: route_hostileBalancePastUint128");
+        }
         assertProperties();
     }
 }

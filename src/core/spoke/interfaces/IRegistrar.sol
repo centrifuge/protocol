@@ -55,10 +55,16 @@ interface IRegistrar {
     ///         shape); registrars whose token supports a privileged `authTransferFrom` need no allowance.
     function burn(address token, address from, uint256 amount) external;
 
-    /// @notice Transfers `amount` of `token` from `from` to `to` without the owner's on-chain approval.
-    /// @dev    OPTIONAL capability: implementations for standards without a privileged transfer
+    /// @notice Transfers `amount` of `token` from `from` to `to` on behalf of `sender`, bypassing the token's transfer
+    ///         restrictions.
+    /// @dev    Privileged over the restrictions only, not the allowance. With `sender == from` none is needed, the
+    ///         core caller having checked consent; otherwise the transfer MUST spend `sender`'s ERC20 allowance over
+    ///         `from` and revert without enough, as `transferFrom` would. Vaults rely on it for a spender's ERC-7540
+    ///         `requestRedeem` and ERC-4626 exit.
+    ///         OPTIONAL capability: implementations for standards without a privileged transfer
     ///         mechanism MUST revert.
-    /// @param  sender The address initiating the transfer (forwarded to hooks/policies)
+    /// @param  sender The address initiating the transfer, whose allowance is spent when it is not `from`
+    ///         (also forwarded to hooks/policies)
     function authTransferFrom(address token, address sender, address from, address to, uint256 amount) external;
 
     /// @notice Updates the name and symbol of `token`.

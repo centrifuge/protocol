@@ -3,8 +3,10 @@ pragma solidity 0.8.28;
 
 import {FlowTargets} from "./FlowTargets.sol";
 
+import {D18} from "../../../../src/misc/types/D18.sol";
 import {IAuth} from "../../../../src/misc/interfaces/IAuth.sol";
 import {CastLib} from "../../../../src/misc/libraries/CastLib.sol";
+import {MathLib} from "../../../../src/misc/libraries/MathLib.sol";
 
 import {MockAdapter} from "../../../core/mocks/MockAdapter.sol";
 
@@ -838,7 +840,12 @@ abstract contract GapTargets is FlowTargets {
             honestGas + HOSTILE_GAS_SLACK,
             "a hostile underlying made the capacity view cost more"
         );
-        t(viewed, "a hostile underlying made maxWithdraw revert");
+        // Accepted: told of the largest liquidity, the view prices the holder's whole balance, which reverts once it
+        // is worth more than `uint128` holds, as every conversion of such an amount does
+        bool tooLarge =
+            !viewed && mode == 3 && bytes4(ret) == MathLib.Uint128_Overflow.selector && _balancePastUint128(actor);
+        t(viewed || tooLarge, "a hostile underlying made maxWithdraw revert");
+        if (tooLarge) _ok("route_hostileBalancePastUint128");
         if (viewed && mode != 3) {
             eq(abi.decode(ret, (uint256)), honest, "a reverting or oversized quote changed the exit capacity");
         }
@@ -853,6 +860,20 @@ abstract contract GapTargets is FlowTargets {
         }
         hostileUnderlying.setMode(0);
         _ok("route_hostileUnderlying");
+    }
+
+    /// @dev Whether `actor`'s pool A shares are worth more assets than `uint128` holds at the oracle's prices, or the
+    ///      prices are so far apart that any amount may be.
+    function _balancePastUint128(address actor) internal view returns (bool) {
+        (D18 ppa, D18 pps,) = spokeOracle.prices(poolA, scA, usdcId);
+        if (ppa.raw() < 1e9 || ppa.raw() > 1e27 || pps.raw() < 1e9 || pps.raw() > 1e27) return true;
+        uint256 value = MathLib.mulDiv(
+            shareA.balanceOf(actor),
+            10 ** USDC_DECIMALS * uint256(pps.raw()),
+            10 ** SHARE_DECIMALS * uint256(ppa.raw()),
+            MathLib.Rounding.Up
+        );
+        return value > type(uint128).max;
     }
 
     /// @dev Assets sent straight to a contract that can hold them are not lost: Root (or, where it is not a ward, the
@@ -896,11 +917,18 @@ abstract contract GapTargets is FlowTargets {
         _ok("donate_andRecover");
     }
 
+    /// @dev The rebate vault's rate, up to 200%: past 100% a rebate is larger than the trade it applies to.
+    function rebate_setRate(uint256 bps) public updateGhosts(OpType.USER) {
+        rebatingPolicy.setRebate(uint16(between(bps, 0, 20_000)));
+        _ok("rebate_setRate");
+    }
+
     /// @dev An instant trade on the vault whose policy rebates every trade, paid by a source that approved the vault.
     ///      Nothing is created or lost: on a deposit the escrow takes in what the caller and the rebate source paid,
     ///      and on a redemption the receiver gets what the escrow and the rebate source gave up, which is the
     ///      payout the call returned. A vault that took the rebate out of the escrow as well as from the source
-    ///      would pay it twice.
+    ///      would pay it twice. A trade refused at a rebate past 100% is counted apart, not judged: SPECIFICATION
+    ///      marks a rebate larger than its trade `n` (it panics rather than raising an error).
     function vault_rebatedTrade(uint256 actorSeed, uint256 amount, uint8 kind) public updateGhosts(OpType.USER) {
         address actor = _liquidHolder(actorSeed);
         (bool member,) = fullRestrictions.isMember(address(shareA), actor);
@@ -923,7 +951,7 @@ abstract contract GapTargets is FlowTargets {
             );
             vm.prank(actor);
             usdc.approve(address(rebateVault), 0);
-            if (!success) return _reverted("vault_rebatedTrade");
+            if (!success) return _rebateRefused(ret);
             eq(
                 usdc.balanceOf(address(_escrow(poolA))) - escrowBefore,
                 (actorBefore - usdc.balanceOf(actor)) + (sourceBefore - usdc.balanceOf(REBATER)),
@@ -937,7 +965,7 @@ abstract contract GapTargets is FlowTargets {
             shares = between(amount, 1, shares);
             (success, ret) =
                 _callAs(actor, address(rebateVault), abi.encodeWithSignature("redeem(uint256,address)", shares, actor));
-            if (!success) return _reverted("vault_rebatedTrade");
+            if (!success) return _rebateRefused(ret);
             uint256 gained = usdc.balanceOf(actor) - actorBefore;
             eq(gained, abi.decode(ret, (uint256)), "an instant redemption paid other than the payout it returned");
             eq(
@@ -947,6 +975,13 @@ abstract contract GapTargets is FlowTargets {
             );
         }
         _ok("vault_rebatedTrade");
+    }
+
+    /// @dev Only the underflow panic, at a rate past 100%, is the specification's rebate larger than its trade.
+    function _rebateRefused(bytes memory ret) internal {
+        bool underflow = ret.length == 36 && bytes4(ret) == bytes4(0x4e487b71) && uint8(ret[35]) == 0x11;
+        if (underflow && rebatingPolicy.rebateBps() > 10_000) return _ok("vault_rebatePastTrade");
+        _reverted("vault_rebatedTrade");
     }
 
     /// @dev The basin draw and its repayment: the escrow is drained, an instant redemption on the basin vault draws on

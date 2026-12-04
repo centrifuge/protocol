@@ -124,8 +124,9 @@ abstract contract ConservationProperties is BeforeAfter, Asserts {
     ///      figure is zero. A lapsed one is refused the fill only, so `maxDeposit` and `maxRedeem`, which count only
     ///      the fill, are zero, while `maxMint` and `maxWithdraw` are the refund, at most the total here and exact in
     ///      `vault_lapsedClaimsWhatMaxOffers`. On a vault without its manager role the figures are only bounded: the
-    ///      views do not read the role. Not asserted for a controller with nothing claimable: its figures are then
-    ///      the instant lane's capacity.
+    ///      views do not read the role. While the escrow's reservations exceed its holding, `Escrow.withdraw` pays no
+    ///      one, so the redeem side's figures are zero. Not asserted for a controller with nothing claimable: its
+    ///      figures are then the instant lane's capacity.
     function property_maxMatchesClaimable() public {
         for (uint8 v; v < vaults.length; v++) {
             IAsyncVault vault = vaults[v];
@@ -144,7 +145,13 @@ abstract contract ConservationProperties is BeforeAfter, Asserts {
                     );
                 }
                 uint256 assets = vault.claimableWithdraw(actor);
-                if (assets != 0) {
+                if (assets != 0 && _overReserved()) {
+                    eq(
+                        vault.maxWithdraw(actor) + vault.maxRedeem(actor),
+                        0,
+                        "a redeem claim offered while over-reserved"
+                    );
+                } else if (assets != 0) {
                     _matches(vault.maxWithdraw(actor), assets, gate, true, "maxWithdraw != the claimable assets");
                     _matches(
                         vault.maxRedeem(actor),

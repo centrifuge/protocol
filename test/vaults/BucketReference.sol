@@ -59,8 +59,11 @@ library BucketReference {
         r.isDeposit = b.isDeposit;
         if (c.amount != 0 && c.foldedSettlements != b.settlements) {
             (uint128 sa, uint128 ss, uint128 sc, uint128 sn) = settled(s, localId, controller);
-            r.assets = sa - c.foldedAssets;
-            r.shares = ss - c.foldedShares;
+            // A slice with nothing in its ledger's unit is not credited, and its fill snapshot stays for a later fold
+            if (b.isDeposit ? ss != 0 : sa != 0) {
+                r.assets = sa - c.foldedAssets;
+                r.shares = ss - c.foldedShares;
+            }
             r.cancelledGross = sc - c.foldedCancelledGross;
             r.cancelledNet = sn - c.foldedCancelledNet;
         }

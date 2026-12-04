@@ -513,11 +513,11 @@ contract BucketHandler is Test {
         return r.completed;
     }
 
-    /// @dev A fold credits exactly the slice it reports, on the side's ledger unit gate and nowhere else, and a fold
-    ///      deferred for want of room reports nothing and changes nothing.
+    /// @dev A fold credits exactly the slice it reports, whenever either leg of it is non-zero, and a fold deferred
+    ///      for want of room reports nothing and changes nothing.
     function _checkCredit(address who, InvestmentState memory before, FoldResult memory r) internal {
         InvestmentState storage l = _ledgers[who];
-        bool credited = r.isDeposit ? r.shares != 0 : r.assets != 0;
+        bool credited = r.assets != 0 || r.shares != 0;
         bool ok = r.isDeposit
             ? (l.depositShares - before.depositShares == (credited ? r.shares : 0)
                     && l.depositAssets - before.depositAssets == (credited ? r.assets : 0)
@@ -657,7 +657,9 @@ contract BucketHandler is Test {
         for (uint256 k; k < 4; k++) {
             require(settledSum[k] <= bucketLevel[k], "slices exceed the bucket-level amount");
             require(owed[k] <= bucketLevel[k], "more owed than the bucket settled");
-            if (s.outstanding(lid) == 0) {
+            // The other unit is credited only to a slice with some of the ledger's, so one with none leaves it
+            bool other = k == (b.isDeposit ? 0 : 1);
+            if (s.outstanding(lid) == 0 && !other) {
                 require(owed[k] + ghostParts[lid] >= bucketLevel[k], "more dust than one unit per stake");
             }
         }
@@ -677,8 +679,13 @@ contract BucketHandler is Test {
             if (c.amount == 0 || c.foldedSettlements != b.settlements) continue;
             require(s.outstanding(lid) != 0, "a spent contribution can no longer retire");
             (uint128 sa, uint128 ss, uint128 sc, uint128 sn) = s.settled(lid, actors[a]);
-            require(c.foldedAssets == sa, "skipped an unfolded asset slice");
-            require(c.foldedShares == ss, "skipped an unfolded share slice");
+            // The other unit lags only while the slice has none of the ledger's
+            bool isDeposit = s.buckets[lid].isDeposit;
+            require(isDeposit ? c.foldedShares == ss : c.foldedAssets == sa, "skipped an unfolded slice");
+            require(
+                isDeposit ? ss == 0 || c.foldedAssets == sa : sa == 0 || c.foldedShares == ss,
+                "skipped an unfolded other-unit slice"
+            );
             require(c.foldedCancelledGross == sc, "skipped an unfolded cancellation");
             require(c.foldedCancelledNet == sn, "skipped an unfolded net cancellation");
         }
@@ -749,22 +756,20 @@ contract BucketHandler is Test {
         if (c.amount == 0) return 0;
         (uint128 sa, uint128 ss,, uint128 sn) = s.settled(lid, who);
         uint128 settledPart = _remainder(lid, who) - s.pendingNow(lid, who);
+        bool isDeposit = s.buckets[lid].isDeposit;
+        // A slice counts only once its ledger's unit is non-zero, which is all the vault credits.
+        if (isDeposit ? ss == 0 : sa == 0) (sa, ss) = (c.foldedAssets, c.foldedShares);
         if (!_fitsLedger(who, lid, u, sa - c.foldedAssets, ss - c.foldedShares, sn - c.foldedCancelledNet)) {
             return s.pendingAtFold(lid, who);
         }
-        // A slice counts only when its ledger's unit is non-zero, which is all the vault credits.
-        if (s.buckets[lid].isDeposit) {
-            if (ss != c.foldedShares) {
-                u.depositShares += ss - c.foldedShares;
-                u.depositAssets += sa - c.foldedAssets;
-            }
+        if (isDeposit) {
+            u.depositShares += ss - c.foldedShares;
+            u.depositAssets += sa - c.foldedAssets;
             u.depositPending -= settledPart;
             u.refundAssets += sn - c.foldedCancelledNet;
         } else {
-            if (sa != c.foldedAssets) {
-                u.redeemShares += ss - c.foldedShares;
-                u.redeemAssets += sa - c.foldedAssets;
-            }
+            u.redeemShares += ss - c.foldedShares;
+            u.redeemAssets += sa - c.foldedAssets;
             u.redeemPending -= settledPart;
             u.refundShares += sn - c.foldedCancelledNet;
         }
@@ -782,16 +787,14 @@ contract BucketHandler is Test {
         InvestmentState storage l = _ledgers[who];
         if (s.buckets[lid].isDeposit) {
             if (
-                shares != 0
-                    && (uint256(l.depositShares) + u.depositShares + shares > max
-                        || uint256(l.depositAssets) + u.depositAssets + assets > max)
+                uint256(l.depositShares) + u.depositShares + shares > max
+                    || uint256(l.depositAssets) + u.depositAssets + assets > max
             ) return false;
             return net == 0 || uint256(l.refundAssets) + u.refundAssets + net <= max;
         }
         if (
-            assets != 0
-                && (uint256(l.redeemAssets) + u.redeemAssets + assets > max
-                    || uint256(l.redeemShares) + u.redeemShares + shares > max)
+            uint256(l.redeemAssets) + u.redeemAssets + assets > max
+                || uint256(l.redeemShares) + u.redeemShares + shares > max
         ) return false;
         return net == 0 || uint256(l.refundShares) + u.refundShares + net <= max;
     }
@@ -982,7 +985,7 @@ abstract contract BucketInvariantsBase is Test {
         handler.checkHorizon();
     }
 
-    /// @dev A transfer moves only the sender's unsettled remainder: a sender whose settled slice is still unfolded,
+    /// @dev A transfer moves only what is still pending for the sender: a sender whose settled slice is still unfolded,
     ///      as when its fold was deferred for want of ledger room, cannot move it to the recipient.
     function invariant_aTransferMovesOnlyTheUnsettledRemainder() public view {
         assertEq(handler.staleTransfers(), 0, "a transfer moved the sender's settled slice");

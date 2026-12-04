@@ -344,13 +344,13 @@ contract StdHubPolicy is IStdHubPolicy {
         if (kind == uint8(OrderBookAction.Cancel)) {
             if (inner.length < 32 * 9) return delay;
             (, Cancellation memory c) = abi.decode(inner, (uint8, Cancellation));
-            return c.net <= c.amount && _withinFee(c.amount, c.net) ? 0 : delay;
+            return c.net <= c.amount && _withinFee(c.amount, c.net, MathLib.Rounding.Down) ? 0 : delay;
         }
         if (kind != uint8(OrderBookAction.Fulfill)) return delay; // SetObserver / unknown: out of policy
         if (inner.length < 32 * 11) return delay;
         (, Fulfillment memory f) = abi.decode(inner, (uint8, Fulfillment));
 
-        if (!_withinFee(f.fill, f.net)) return delay;
+        if (!_withinFee(f.fill, f.net, MathLib.Rounding.Up)) return delay;
         if (maxFulfillPriceDeviation == type(uint128).max) return 0; // price guard disabled
 
         // Without a holding the hub prices the asset at 1.0, a reference that is nothing a fill could be held to
@@ -366,13 +366,14 @@ contract StdHubPolicy is IStdHubPolicy {
 
     /// @dev The fill-vs-net delta must be within `maxFeeBps` of the fill for a fee (`net <= fill`) and
     ///      within `maxRebateBps` for a rebate the pool pre-funds (`net > fill`). `type(uint128).max`
-    ///      disables either bound.
-    function _withinFee(uint128 fill, uint128 net) internal view returns (bool) {
-        // A fee rounds up like the fee it bounds, so one of exactly `maxFeeBps` stays in policy. A rebate has no
-        // such producer, so its bound rounds down and never admits more than the configured rate.
+    ///      disables either bound. `feeRounding` rounds the fee bound.
+    function _withinFee(uint128 fill, uint128 net, MathLib.Rounding feeRounding) internal view returns (bool) {
+        // A fulfillment fee rounds up like the fee `FeeRequestManager` charges, so one of exactly `maxFeeBps` stays
+        // in policy. A cancellation fee and a rebate have no such producer, so their bounds round down and never
+        // admit more than the configured rate.
         if (net <= fill) {
             return maxFeeBps == type(uint128).max
-                || uint256(fill - net) <= MathLib.fractionOf(fill, maxFeeBps, MathLib.BPS, MathLib.Rounding.Up);
+                || uint256(fill - net) <= MathLib.fractionOf(fill, maxFeeBps, MathLib.BPS, feeRounding);
         }
         return maxRebateBps == type(uint128).max
             || uint256(net - fill) <= MathLib.fractionOf(fill, maxRebateBps, MathLib.BPS, MathLib.Rounding.Down);

@@ -230,7 +230,10 @@ contract VaultIndexer {
         if (p.foldedSettlements == b.settlements) return _pendingAtFold(b, p);
         if (_outstanding(b) == 0) return 0;
         Slice memory s = slice(b, p.amount);
-        return _sat(p.amount, (b.isDeposit ? s.assets : s.shares) + s.cancelledGross);
+        // A slice with nothing in the ledger's unit leaves the fill snapshot, so its native leg is still pending
+        uint128 native =
+            b.isDeposit ? (s.shares == 0 ? p.foldedAssets : s.assets) : (s.assets == 0 ? p.foldedShares : s.shares);
+        return _sat(p.amount, native + s.cancelledGross);
     }
 
     /// @notice A contributor's settled slice of a bucket: the whole bucket for a sole owner, otherwise each
@@ -629,13 +632,14 @@ contract VaultIndexer {
     }
 
     /// @dev What a fold of the contributor credits now: the settled slice less what it folded already. A slice that
-    ///      floors to nothing in the ledger's unit is dust and credits nothing, and the cancellation part is skipped
+    ///      floors to nothing in the ledger's unit credits nothing yet, and the cancellation part is skipped
     ///      without a cancellation.
     function _wanted(Bucket storage b, Position storage p) internal view returns (Slice memory w) {
         Slice memory s = slice(b, p.amount);
-        w.assets = s.assets - p.foldedAssets;
-        w.shares = s.shares - p.foldedShares;
-        if (b.isDeposit ? w.shares == 0 : w.assets == 0) (w.assets, w.shares) = (0, 0);
+        if (b.isDeposit ? s.shares != 0 : s.assets != 0) {
+            w.assets = s.assets - p.foldedAssets;
+            w.shares = s.shares - p.foldedShares;
+        }
         if (s.cancelledGross != 0 || s.cancelledNet != 0) {
             w.cancelledGross = s.cancelledGross - p.foldedCancelledGross;
             w.cancelledNet = s.cancelledNet - p.foldedCancelledNet;
@@ -644,8 +648,10 @@ contract VaultIndexer {
 
     function _advance(Bucket storage b, Position storage p) internal {
         Slice memory s = slice(b, p.amount);
-        p.foldedAssets = s.assets;
-        p.foldedShares = s.shares;
+        if (b.isDeposit ? s.shares != 0 : s.assets != 0) {
+            p.foldedAssets = s.assets;
+            p.foldedShares = s.shares;
+        }
         if (s.cancelledGross != 0 || s.cancelledNet != 0) {
             p.foldedCancelledGross = s.cancelledGross;
             p.foldedCancelledNet = s.cancelledNet;
@@ -781,12 +787,12 @@ contract VaultIndexer {
 
     /// @dev The instant trade's own event has to name the same trade as the ERC-4626 event beside it, with no join
     ///      by log position.
-    function _instant(address v, address receiver, address caller, bytes memory d) internal {
+    function _instant(address v, address receiver, address trader, bytes memory d) internal {
         seen[uint256(Kind.InstantFees)]++;
         Instant memory i = abi.decode(d, (Instant));
         Standard storage s = _standard[v];
-        bool same =
-            s.set && s.isDeposit == i.isDeposit && s.shares == i.shares && s.sender == caller && s.receiver == receiver;
+        bool same = s.set && s.isDeposit == i.isDeposit && s.shares == i.shares
+            && (i.isDeposit ? s.sender : s.owner) == trader && s.receiver == receiver;
         if (!same) _flag("InstantFees does not match the ERC-4626 event beside it", i.shares, s.shares);
         // The assets a deposit escrowed are what the caller paid less the fee it paid on top
         if (i.isDeposit && s.set) expectedOffer[v] += uint256(int256(uint256(s.assets)) - i.feeAssets);

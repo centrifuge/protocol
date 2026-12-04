@@ -77,7 +77,8 @@ abstract contract ConservationTargets is FlowTargets {
     /// @dev Claims part of a position, then the rest of the range, against one claim of the whole. The ledger
     ///      converts pro-rata and the remainder goes to the pool, so two claims never pay more shares or assets, nor
     ///      charge less, than one, and lose at most one unit between them. `deposit` and `redeem` round down, `mint`
-    ///      and `withdraw` round up; the quotes are the claims (`vault_previewIsTheClaim`).
+    ///      and `withdraw` round up; the quotes are the claims (`vault_previewIsTheClaim`), so only a vault with an
+    ///      instant policy is checked: a fully-async one quotes no one.
     function vault_splitClaim(uint256 actorSeed, uint256 vaultSeed, uint256 firstSeed, uint256 secondSeed, uint8 kind)
         public
         updateGhosts(OpType.USER)
@@ -88,6 +89,7 @@ abstract contract ConservationTargets is FlowTargets {
         uint256 max;
         (p.vault, p.actor, max) = _findClaim(actorSeed, vaultSeed, p.isDeposit, p.byShares);
         if (max < 2 || frozen[p.actor] || !_healthy(p.vault, p.actor) || (!p.isDeposit && _overReserved())) return;
+        if (address(p.vault.instantPolicy()) == address(0)) return;
         p.first = between(firstSeed, 1, max - 1);
         p.second = between(secondSeed, 1, max - p.first);
         p.selector = p.isDeposit

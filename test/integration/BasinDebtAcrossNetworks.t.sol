@@ -169,15 +169,9 @@ contract BasinDebtAcrossNetworksTest is EndToEndFlows {
 
         basin = new ERC20Basin(sideA.usdc, LP);
         route = new BasinLiquidityRoute(
-            basin, sideA.spoke, address(deployA.envoy()), accountingToken, address(deployA.root())
+            basin, LP, sideA.spoke, address(deployA.envoy()), accountingToken, address(deployA.root())
         );
-
-        liabilityTokenId = accountingToken.toTokenId(POOL_A, address(sideA.usdc), true);
-        vm.prank(ANY);
-        sideA.spoke.registerAsset{value: GAS}(h.centrifugeId, address(accountingToken), liabilityTokenId, ANY);
-        liabilityId = sideA.spokeRegistry.assetToId(address(accountingToken), liabilityTokenId);
-
-        _configureNAV();
+        basin.setLiquidityProvider(address(route), false, true);
 
         vm.prank(FM);
         h.hub.updateManager{value: GAS}(
@@ -186,6 +180,14 @@ contract BasinDebtAcrossNetworksTest is EndToEndFlows {
         _managerCallA(address(accountingToken), abi.encode(address(route).toBytes32(), true));
 
         _deployBasinVault();
+
+        liabilityTokenId = route.liabilityId(address(vault));
+        vm.prank(ANY);
+        sideA.spoke.registerAsset{value: GAS}(h.centrifugeId, address(accountingToken), liabilityTokenId, ANY);
+        liabilityId = sideA.spokeRegistry.assetToId(address(accountingToken), liabilityTokenId);
+
+        _configureNAV();
+
         _managerCallA(
             address(route), abi.encode(IBasinLiquidityRoute.ConfigKind.Limit, address(vault), abi.encode(LINE))
         );

@@ -13,6 +13,8 @@ import {Root} from "../../src/admin/Root.sol";
 import {ISafe} from "../../src/admin/interfaces/ISafe.sol";
 import {IOpsGuardian} from "../../src/admin/interfaces/IOpsGuardian.sol";
 
+import {HookPolicies} from "../../src/token/hooks/HookPolicies.sol";
+
 import {DeployPhase} from "../../script/deploy/GatedDeployer.s.sol";
 import {
     DeployerInput,
@@ -576,6 +578,23 @@ contract FullDeploymentTestNonCore is FullDeploymentConfigTest {
         assertEq(redemptionRestrictionsHook.envoy(), address(envoy));
         assertEq(address(redemptionRestrictionsHook.escrowProvider()), address(escrowFactory));
         assertFalse(redemptionRestrictionsHook.isEscrow(nonWard));
+    }
+
+    function testDepositOnly(address nonWard) public view {
+        // permissions set correctly
+        vm.assume(nonWard != address(root));
+        vm.assume(nonWard != address(shareTokenRegistrar));
+
+        assertEq(depositOnlyHook.wards(address(root)), 1);
+        assertEq(depositOnlyHook.wards(address(shareTokenRegistrar)), 1);
+        assertEq(depositOnlyHook.wards(nonWard), 0);
+
+        // dependencies set correctly
+        assertEq(address(depositOnlyHook.root()), address(root));
+        assertEq(depositOnlyHook.envoy(), address(envoy));
+        assertEq(address(depositOnlyHook.escrowProvider()), address(escrowFactory));
+        assertFalse(depositOnlyHook.isEscrow(nonWard));
+        assertEq(depositOnlyHook.policy(), HookPolicies.depositOnly());
     }
 
     function testFreelyTransferable(address nonWard) public view {
