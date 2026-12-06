@@ -34,6 +34,9 @@ interface IAccountingToken is IERC6909ExclOperator, IERC6909MetadataExt, IManage
     function burn(address owner, uint256 tokenId, uint256 amount, ShareClassId scId) external;
 
     /// @notice Compute the ERC6909 token ID for a pool + asset pair.
+    /// @dev    Bits 224 to 254 are left zero and are read for neither the pool nor the asset, so a minter may set
+    ///         them to book into an id no other minter derives through this function. Minting rights are per
+    ///         pool, so any minter of the pool can still mint and burn that id.
     /// @param poolId    Pool identifier (uint64).
     /// @param asset     Asset address.
     /// @param liability Whether this is a liability token.

@@ -282,7 +282,8 @@ interface ISpoke is IBatchedMulticall, IRequestRouter {
     /// @notice Force-transfers share tokens
     /// @param poolId The pool identifier
     /// @param scId The share class identifier
-    /// @param sender The address initiating the transfer
+    /// @param sender The address initiating the transfer. Its share allowance over `from` is spent unless it is `from`
+    ///        itself (`IRegistrar.authTransferFrom`), so the caller names `from` only where it has checked consent
     /// @param from The address to transfer from
     /// @param to The address to transfer to
     /// @param amount The amount to transfer
