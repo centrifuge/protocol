@@ -42,6 +42,327 @@
       "address": "0x1Fa8a2fe2eAE2373B03Fa313E016605EB86cBae8",
       "blockNumber": 10142074,
       "version": "v3.1"
+    },
+    "gasService": {
+      "address": "0x61a4db13e6F71ed0eA8f3e99d8a945AFc770E383",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "gateway": {
+      "address": "0x7C6143802B8f7FcF36c0B8350719fbC122A67b76",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "multiAdapter": {
+      "address": "0xD24eBfB96a903B30d1bBF5B4dFd902C359fb861A",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "envoy": {
+      "address": "0x323a14c35d30D2Eb9a6a62Df9844Cf3E445535f8",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "messageProcessor": {
+      "address": "0x65dfDfBc99cD7DB94616664d6ee9477834B87E7e",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "messageDispatcher": {
+      "address": "0x54cde9C2a736384D8cCE0a0689A4325380693ea5",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "shareTokenRegistrar": {
+      "address": "0xDDD419ecE02fB6571faa47Ae5F4D80bE499577bd",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "escrowFactory": {
+      "address": "0xC77D5fb37fC9E4CC4aa5A8daB27Ad4AF6f09a18b",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "spokeRegistry": {
+      "address": "0x968108FB63c48304ea598C24381611459598796c",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "snapshotQueue": {
+      "address": "0xB5B77271C718c5ef5f617fc14586F6BB174FB5E7",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "spoke": {
+      "address": "0xa1B5C35bFC87CAF32040E7B63d45Ac0d19Ac7Af2",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "spokeHandler": {
+      "address": "0xA1f9CdAFC4C37420C8D13C4b410B854b81C3d9F9",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "hubRegistry": {
+      "address": "0x1EC1ABca8C75d211b282288dEbf27d9979A33c99",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "accounting": {
+      "address": "0x27f0b0b077765Ec71D9c7e3DB80F69b461826002",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "holdings": {
+      "address": "0xf59B70173E526928A011F64D21A5378072b58e81",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "shareClassManager": {
+      "address": "0x1A54Cf52E2C8cB85fcEcEED3Ce399AaF2D533f7E",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "hub": {
+      "address": "0x82e1Ce3E9B53613cfa52544FFDE5152d3b1930aE",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "hubHandler": {
+      "address": "0xb92585f42A18D2A5009D9F8174c59f1eE8BF873D",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "protocolGuardian": {
+      "address": "0x89A569f5F2d77A3BA5a537A56d68Af3Ad314CF67",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "opsGuardian": {
+      "address": "0xaBbA78eD61C94EeA9dCd0E25Abb132494d75AA5c",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "refundEscrowFactory": {
+      "address": "0x1ba9179995c7fed6441dC8468D060528a6aD4dD3",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "subsidyManager": {
+      "address": "0xc12ed65f02a6f9924743e75d0154C06Cbf06F9D6",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "asyncRequestManager": {
+      "address": "0x75f4132B9f6D665a6A00b654B64A4349bB49CFE3",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "syncManager": {
+      "address": "0x189Cfff91302Db48d7e38aD63282c018F1C68a2e",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "vaultRouter": {
+      "address": "0x81afe62545D4F625E61AB929F09E3f010F1B079c",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "asyncVaultFactory": {
+      "address": "0x74876C8ac9DC5ae2BEAb9F555C2834b0d18F10Bf",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "syncDepositVaultFactory": {
+      "address": "0x4E8afD76320AEddC3631F56eFEb6180809b573c5",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "freezeOnlyHook": {
+      "address": "0xc9161300F17ea5c4eb169E2bb34b232C0023AF1D",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "fullRestrictionsHook": {
+      "address": "0x5CfDD9111aA2F23F58B1473f031ee8A839fa8869",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "freelyTransferableHook": {
+      "address": "0x0D60d63c15e09fFB904D4e728852E512a35d8447",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "redemptionRestrictionsHook": {
+      "address": "0x49E1D75cDC57F3FC73f6ede36Fa933254A3c82A6",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "queueManager": {
+      "address": "0x44D60a10e8921de95190bD490E3038a3f2Da6e1C",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "accountingToken": {
+      "address": "0x4FC3E0Afc12026b835781Ed7381c2dB36362B605",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "adapterFailover": {
+      "address": "0x675Be3C4e459705dF8AED5e875dE2e25F75c78e4",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "scriptHelpers": {
+      "address": "0x3011f8Ca902e67f69ad7D7a8D0B55622Ea69Ed5e",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "onchainPMFactory": {
+      "address": "0x062E84d2a0f33f69f8899B4dd38993A74179a811",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "flashLoanHelper": {
+      "address": "0x449532DdcDc68E0740d99932f4129DA89210b1c0",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "onOffRampFactory": {
+      "address": "0xb85e32e582559E8B3eCf661366C18e7b897d10a6",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "shareManager": {
+      "address": "0xE587B9DC2659d8742447044d964Ea3aE72F4A9Ad",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "approvalGuard": {
+      "address": "0xd3b58DA685f19d2d07311BC92Cc6ce10caCFA26b",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "circuitBreakerGuard": {
+      "address": "0x29bd8efEf68534D60e8160990c49217A5c623249",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "slippageGuard": {
+      "address": "0x73bEc5Fc36A4A5c042831DE27d0c5415D3c6F6FE",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "batchRequestManager": {
+      "address": "0x6BF4c88d8B1481fC8feBE56b2cff73a52c71B631",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "identityValuation": {
+      "address": "0xfac9D993C14d21338eC3Ca675678702EB36A4E65",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "oracleValuation": {
+      "address": "0x6ca2d2123B754245d361b2c9a4Bc8440a030E5D6",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "navManager": {
+      "address": "0x4ABb4df5BA06e5Bfd91Ea6d68070e564e8DC5782",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "simplePriceManager": {
+      "address": "0x7606E2EE736DF48f6Fd49088224B0C27CD0ad55C",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "bridgeCircuitBreaker": {
+      "address": "0x302e5985ebcFbB9ECf65aA5290694Abf7D1ABdc7",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "tokenBridge": {
+      "address": "0xeB5201Bb032f81ab934D91032d51a7E2A99b3D72",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "layerZeroAdapter": {
+      "address": "0x97D32B566244485C9CfD30342d0949FeD3929392",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "layerZeroStandbyUnderlying": {
+      "address": "0xAcDaaDAC096c85a5f68DEDAC741127521f71C88B",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "layerZeroStandby": {
+      "address": "0x1A8F728F9F6A8fAe7E9Ac0400C1A4Ab348078Fe4",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "axelarAdapter": {
+      "address": "0x6172E3597698a57B3C745EB496065D6aA209338a",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "axelarStandbyUnderlying": {
+      "address": "0x179B31aA4CD1B0092AF6953C985414625328Acf4",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "axelarStandby": {
+      "address": "0xc0175f58A0389e4a91F20a8d77E9ED0c714A0FB9",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "chainlinkAdapter": {
+      "address": "0x6697cEa511366bf09396D7bF6D675fedA6fa80A3",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "chainlinkStandbyUnderlying": {
+      "address": "0x4ac46D550F8f54Bc119E3b4C592491dBD2c18C27",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "chainlinkStandby": {
+      "address": "0x902488891C75352f2114f86e9924143d608799A7",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "hyperlaneAdapter": {
+      "address": "0x4bECF046078577da8a1b7FAE642183F1BAd1F47F",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "hyperlaneStandbyUnderlying": {
+      "address": "0xb579553FB940Ad78622B146AF26fB5bebbb32bD9",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "hyperlaneStandby": {
+      "address": "0x21417862C551D305779e5435789b7368a77C6ef9",
+      "blockNumber": 11999828,
+      "version": "v3.3"
+    },
+    "v33Migration": {
+      "address": "0x25f4dA387f8154E78763Cac7e545a776c4D245C6",
+      "blockNumber": 12146984,
+      "version": "v3.3.0-migration-test.4",
+      "lockAdmin": "0xc1A929CBc122Ddb8794287D05Bf890E41f23c8cb"
+    },
+    "supervisorFactory": {
+      "address": "0x947436EC2A1a941c4E608C5B98a7c4b7Fe836821",
+      "blockNumber": 12201465,
+      "version": "v3.3"
+    },
+    "stdHubPolicyFactory": {
+      "address": "0x2E62DE7f44Ba4a22BaB773e6c947A57ec515f905",
+      "blockNumber": 12201465,
+      "version": "v3.3"
     }
   }
 }

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 pragma solidity ^0.8.0;
 
-import {D18, d18} from "../../../../src/misc/types/D18.sol";
-
 import {Escrow} from "../../../../src/core/spoke/Escrow.sol";
 import {PoolId} from "../../../../src/core/types/PoolId.sol";
 import {AssetId} from "../../../../src/core/types/AssetId.sol";
@@ -12,6 +10,7 @@ import {IEscrow} from "../../../../src/core/spoke/interfaces/IEscrow.sol";
 import {IBaseVault} from "../../../../src/vaults/interfaces/IBaseVault.sol";
 import {REASON_DEPOSIT} from "../../../../src/vaults/interfaces/IVaultManagers.sol";
 
+import {vm} from "@chimera/Hevm.sol";
 import {Panic} from "@recon/Panic.sol";
 import {Helpers} from "../utils/Helpers.sol";
 import {MockERC20} from "@recon/MockERC20.sol";
@@ -23,16 +22,22 @@ import {IShareToken} from "../../../../src/token/interfaces/IShareToken.sol";
 
 abstract contract BalanceSheetTargets is BaseTargetFunctions, Properties {
     /// CUSTOM TARGET FUNCTIONS - Add your own target functions here ///
+    /// @dev Prank on the Spoke call itself: an earlier call, even a view, consumes it and the admin calls instead
+    function balanceSheet_revokeAsRevokedManager() public {
+        address actor = _getActor();
+        PoolId poolId = _getPool();
+        ShareClassId scId = _getShareClassId();
+        bytes32 key = _managerKey(poolId, actor);
+        require(ghost_managerRevocations[key] > 0, "actor never lost the manager role");
+        require(!spokeRegistry.manager(poolId, actor), "actor is a manager again");
+
+        vm.prank(actor);
+        try spoke.revoke(poolId, scId, 0) {
+            ghost_managerCallsWhileRevoked[key]++;
+        } catch {}
+    }
+
     /// AUTO GENERATED TARGET FUNCTIONS - WARNING: DO NOT DELETE OR MODIFY THIS LINE ///
-    // NOTE: removed because introduces false positives with auth checks
-    // function balanceSheet_deny() public updateGhosts asActor {
-    //     // Track authorization - deny() requires auth (ward only)
-    //     _trackAuthorization(_getActor(), PoolId.wrap(0)); // Global operation, use PoolId 0
-    //     _checkAndRecordAuthChange(_getActor()); // Track auth changes from deny()
-
-    //     spoke.deny(_getActor());
-    // }
-
     function balanceSheet_deposit(uint256 tokenId, uint128 amount) public updateGhosts asActor {
         IBaseVault vault = IBaseVault(_getVault());
         PoolId poolId = vault.poolId();
@@ -53,27 +58,6 @@ abstract contract BalanceSheetTargets is BaseTargetFunctions, Properties {
 
         // Track escrow balance sufficiency
         ghost_escrowSufficiencyTracked[assetKey] = true;
-
-        // Track asset-share proportionality for deposits
-        // Track deposit amounts and exchange rate before deposit
-        ghost_cumulativeAssetsDeposited[assetKey] += amount;
-        ghost_depositProportionalityTracked[assetKey] = true;
-
-        // Get current exchange rate (price per asset in pool terms)
-        try spokeRegistry.pricePoolPerAsset(poolId, scId, assetId, true) returns (D18 pricePerAsset) {
-            // Store weighted average exchange rate
-            uint256 totalOps = 1; // Simplified tracking
-            if (totalOps == 1) {
-                ghost_depositExchangeRate[assetKey] = D18.unwrap(pricePerAsset);
-            } else {
-                // Update running average: new_avg = (old_avg * (n-1) + new_value) / n
-                uint256 oldAvg = ghost_depositExchangeRate[assetKey];
-                ghost_depositExchangeRate[assetKey] = (oldAvg * (totalOps - 1) + D18.unwrap(pricePerAsset)) / totalOps;
-            }
-        } catch {
-            // If price fetch fails, use 1:1 ratio as fallback
-            ghost_depositExchangeRate[assetKey] = D18.unwrap(d18(1 ether));
-        }
 
         spoke.deposit(poolId, scId, vault.asset(), tokenId, amount);
 
@@ -105,21 +89,7 @@ abstract contract BalanceSheetTargets is BaseTargetFunctions, Properties {
         ghost_totalShareSupply[shareKey] += shares;
         ghost_supplyMintEvents[shareKey] += shares;
 
-        // Track asset-share proportionality for share issuance
-        // Track shares issued for deposits - need to iterate through tracked assets for this pool/shareClass
-        AssetId[] memory assets = _getAssetIds();
-        for (uint256 i = 0; i < assets.length; i++) {
-            bytes32 assetKey = keccak256(abi.encode(poolId, scId, assets[i]));
-            // If this asset has proportionality tracking enabled, update cumulative shares
-            if (ghost_depositProportionalityTracked[assetKey]) {
-                ghost_cumulativeSharesIssuedForDeposits[assetKey] += shares;
-            }
-        }
-
         spoke.issue(poolId, scId, _getActor(), shares);
-
-        issuedBalanceSheetShares[poolId][scId] += shares;
-        shareMints[vault.share()] += shares;
 
         // Update ghost variables
         ghost_totalIssued[shareKey] += shares;
@@ -290,22 +260,29 @@ abstract contract BalanceSheetTargets is BaseTargetFunctions, Properties {
     /// @dev The escrow is per-poolId and SpokeRegistry permits several vaults on one (poolId, scId, asset), so a
     ///      budget derived from the cursor vault alone lets a withdrawal clamped to one vault's backing drain the
     ///      escrow behind another's claims. The reserve therefore spans every vault on the share class.
+    /// @dev Issuance the hub has already performed is reserved too, since it backs a claim that does not exist on
+    ///      the spoke until `notifyDeposit`.
     function balanceSheet_withdrawShares_clamped(uint128 amount) public {
         IBaseVault vault = IBaseVault(_getVault());
         uint256 escrowShares = IShareToken(vault.share()).balanceOf(_getPoolEscrowForVault(vault));
 
-        uint256 claimBacking = _shareClassClaimBacking(vault);
-        uint256 freeFloat = escrowShares > claimBacking ? escrowShares - claimBacking : 0;
-
-        // Cap at the manager's own net issuance. Escrow shares minted by a deposit approval back a claim that only
-        // materializes at notifyDeposit, so a budget derived from existing claims alone still lets a withdrawal
-        // front-run the notify. Bounding to what the manager itself issued reserves those shares without
-        // reimplementing the hub's per-epoch issuance math here.
-        uint256 managerFloat = shareMints[vault.share()];
-        uint256 budget = freeFloat < managerFloat ? freeFloat : managerFloat;
+        uint256 reserved = _shareClassClaimBacking(vault) + _unnotifiedIssuance(vault.poolId(), vault.scId());
+        uint256 budget = escrowShares > reserved ? escrowShares - reserved : 0;
 
         amount = uint128(uint256(amount) % (budget + 1));
         balanceSheet_withdrawShares(amount);
+    }
+
+    /// @dev Escrow shares the hub issued for an approved epoch that no `notifyDeposit` has converted into `maxMint`
+    ///      yet. `_shareClassClaimBacking` cannot see them: the entitlement does not exist on the spoke until the
+    ///      notify, so `maxMint` reads zero while the shares already sit in the escrow. Summed over asset IDs
+    ///      rather than vaults, because issuance is keyed per asset and several vaults may share one asset.
+    function _unnotifiedIssuance(PoolId poolId, ShareClassId scId) internal view returns (uint256 unnotified) {
+        AssetId[] memory assetIds = _getAssetIds();
+
+        for (uint256 i; i < assetIds.length; i++) {
+            unnotified += issuedHubShares[poolId][scId][assetIds[i]];
+        }
     }
 
     /// @dev Shares in the pool escrow that back an outstanding claim on ANY vault of `cursor`'s share class.
@@ -323,15 +300,8 @@ abstract contract BalanceSheetTargets is BaseTargetFunctions, Properties {
 
             bool isAsync = Helpers.isAsyncVault(address(vault));
             for (uint256 i; i < actors.length; i++) {
-                if (isAsync) {
-                    try vault.maxMint(actors[i]) returns (uint256 shareAmt) {
-                        claimBacking += shareAmt;
-                    } catch {}
-                }
+                claimBacking += _owedEscrowShares(vault, actors[i], isAsync);
                 try asyncRequestManager.pendingRedeemRequest(vault, actors[i]) returns (uint256 shareAmt) {
-                    claimBacking += shareAmt;
-                } catch {}
-                try asyncRequestManager.claimableCancelRedeemRequest(vault, actors[i]) returns (uint256 shareAmt) {
                     claimBacking += shareAmt;
                 } catch {}
             }
@@ -345,15 +315,6 @@ abstract contract BalanceSheetTargets is BaseTargetFunctions, Properties {
     function balanceSheet_recoverTokens(address token, uint256 tokenId, uint256 amount) public updateGhosts asActor {
         spoke.recoverTokens(token, tokenId, _getActor(), amount);
     }
-
-    // NOTE: removed because introduces false positives
-    // function balanceSheet_rely() public updateGhosts asActor {
-    //     // Track authorization - rely() requires auth (ward only)
-    //     _trackAuthorization(_getActor(), PoolId.wrap(0)); // Global operation, use PoolId 0
-    //     _checkAndRecordAuthChange(_getActor()); // Track auth changes from rely()
-
-    //     spoke.rely(_getActor());
-    // }
 
     function balanceSheet_revoke(uint128 shares) public updateGhosts asActor {
         IBaseVault vault = _getVault();
@@ -375,21 +336,7 @@ abstract contract BalanceSheetTargets is BaseTargetFunctions, Properties {
         ghost_totalShareSupply[shareKey] -= shares;
         ghost_supplyBurnEvents[shareKey] += shares;
 
-        // Track share revocation for withdrawals
-        // Track shares revoked for all assets in this pool/shareClass
-        AssetId[] memory assets = _getAssetIds();
-        for (uint256 i = 0; i < assets.length; i++) {
-            bytes32 assetKey = keccak256(abi.encode(poolId, scId, assets[i]));
-            // If withdrawal proportionality tracking is enabled for this asset, update cumulative shares
-            if (ghost_withdrawalProportionalityTracked[assetKey]) {
-                ghost_cumulativeSharesRevokedForWithdrawals[assetKey] += shares;
-            }
-        }
-
         spoke.revoke(poolId, scId, shares);
-
-        revokedBalanceSheetShares[poolId][scId] += shares;
-        shareMints[vault.share()] -= shares;
 
         // Update ghost variables
         ghost_totalRevoked[shareKey] += shares;
@@ -407,50 +354,6 @@ abstract contract BalanceSheetTargets is BaseTargetFunctions, Properties {
             ghost_flipCount[shareKey]++;
         }
     }
-
-    // NOTE: removed because introduces false positives when checking actor share balances
-    // function balanceSheet_transferSharesFrom(
-    //     address to,
-    //     uint256 amount
-    // ) public updateGhosts asActor {
-    //     IBaseVault vault = IBaseVault(_getVault());
-    //     PoolId poolId = vault.poolId();
-    //     ShareClassId scId = vault.scId();
-    //     _captureShareQueueState(poolId, scId);
-
-    //     // Track authorization - transferSharesFrom() requires authOrManager(poolId)
-    //     _trackAuthorization(_getActor(), poolId);
-
-    //     // Track endorsement status before transfer
-    //     address from = _getActor();
-    //     address recipient = _getRandomActor(uint256(uint160(to)));
-    //     _trackEndorsedTransfer(from, recipient, poolId, scId);
-
-    //     bytes32 key = keccak256(abi.encode(poolId, scId));
-
-    //     // Attempt the transfer - will revert if from is endorsed
-    //     try
-    //         spoke.transferSharesFrom(
-    //             poolId,
-    //             scId,
-    //             from,
-    //             from,
-    //             recipient,
-    //             amount
-    //         )
-    //     {
-    //         // Transfer succeeded - track as valid
-    //         ghost_validTransferCount[key]++;
-
-    //         // Track balance changes for transfers (supply stays same, only balances shift)
-    //         ghost_supplyOperationOccurred[key] = true;
-    //     } catch {
-    //         // Transfer failed - likely due to endorsement restriction
-    //         if (_isEndorsedContract(from)) {
-    //             ghost_blockedEndorsedTransfers[key]++;
-    //         }
-    //     }
-    // }
 
     /// @dev Property: Withdrawals should not fail when there's sufficient balance
     function balanceSheet_withdraw(uint256 tokenId, uint128 amount) public updateGhosts asActor {
@@ -475,9 +378,6 @@ abstract contract BalanceSheetTargets is BaseTargetFunctions, Properties {
             ghost_escrowAvailableBalance[assetKey] = newAvailable;
             ghost_escrowReservedBalance[assetKey] = ghost_netReserved[assetKey];
 
-            // Track withdrawal proportionality
-            ghost_withdrawalProportionalityTracked[assetKey] = true;
-            ghost_cumulativeAssetsWithdrawn[assetKey] += amount;
             sumOfManagerWithdrawals[vault.asset()] += amount;
         } catch {
             // NOTE: removed because admin can easily cause this to fail
@@ -619,6 +519,13 @@ abstract contract BalanceSheetTargets is BaseTargetFunctions, Properties {
         (uint128 deposits, uint128 withdrawals) = snapshotQueue.queuedAssets(poolId, scId, assetId);
         eq(uint256(deposits), 0, "submitQueuedAssets: queued deposits not flushed to 0");
         eq(uint256(withdrawals), 0, "submitQueuedAssets: queued withdrawals not flushed to 0");
+
+        // Rebase the queue-delta baseline. `SnapshotQueue.flushAssets` is `auth` and reachable only through
+        // `Spoke.submitQueuedAssets`, so this is the sole point at which the legs reset.
+        (uint128 flushTotal, uint128 flushReserved) =
+            Escrow(address(spoke.escrow(poolId))).holding(scId, vault.asset(), 0);
+        ghost_totalAtLastAssetFlush[poolId][scId][assetId] = flushTotal;
+        ghost_reservedAtLastAssetFlush[poolId][scId][assetId] = flushReserved;
     }
 
     function balanceSheet_submitQueuedShares(uint128 extraGasLimit) public updateGhosts asAdmin {

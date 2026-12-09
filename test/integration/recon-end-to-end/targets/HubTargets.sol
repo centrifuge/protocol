@@ -45,6 +45,7 @@ abstract contract HubTargets is BaseTargetFunctions, Properties {
         uint128 pendingBeforeSCM;
         uint128 queuedDepositAmountBefore;
         uint256 maxMintBefore;
+        bool isCancellingBefore;
     }
 
     /// CUSTOM TARGET FUNCTIONS - Add your own target functions here ///
@@ -135,28 +136,32 @@ abstract contract HubTargets is BaseTargetFunctions, Properties {
         uint128 pendingBeforeSCM;
         uint128 queuedDepositAmountBefore;
         uint256 maxMintBefore;
+        bool isCancellingBefore;
         if (hasClaimedAll) {
             (pendingBeforeSCM,, maxMintBefore) = _captureDepositStateBefore(investor);
             // Capture queued deposit amount: _postClaimUpdateQueued adds queued.amount
             // back to pending after claim, offsetting the decrease from _claimDeposit
-            (, queuedDepositAmountBefore) = batchRequestManager.queuedDepositRequest(poolId, scId, assetId, investor);
+            (isCancellingBefore, queuedDepositAmountBefore) =
+                batchRequestManager.queuedDepositRequest(poolId, scId, assetId, investor);
         }
 
+        // Filled field-by-field rather than as one literal: an 11-field literal holds every value live at once and
+        // overflows the stack.
+        NotifyDepositParams memory params;
+        params.actor = actor;
+        params.poolId = poolId;
+        params.scId = scId;
+        params.assetId = assetId;
+        params.investor = investor;
+        params.maxClaims = maxClaims;
+        params.hasClaimedAll = hasClaimedAll;
+        params.pendingBeforeSCM = pendingBeforeSCM;
+        params.queuedDepositAmountBefore = queuedDepositAmountBefore;
+        params.maxMintBefore = maxMintBefore;
+        params.isCancellingBefore = isCancellingBefore;
+
         // Execute call and validation in separate function (fresh stack frame)
-        _executeNotifyDepositAndValidate(
-            NotifyDepositParams({
-                actor: actor,
-                poolId: poolId,
-                scId: scId,
-                assetId: assetId,
-                investor: investor,
-                maxClaims: maxClaims,
-                hasClaimedAll: hasClaimedAll,
-                pendingBeforeSCM: pendingBeforeSCM,
-                queuedDepositAmountBefore: queuedDepositAmountBefore,
-                maxMintBefore: maxMintBefore
-            })
-        );
+        _executeNotifyDepositAndValidate(params);
     }
 
     function _executeNotifyDepositAndValidate(NotifyDepositParams memory params) private {
@@ -187,13 +192,7 @@ abstract contract HubTargets is BaseTargetFunctions, Properties {
 
         // Handle validation
         if (params.hasClaimedAll) {
-            _validateDepositClaimComplete(
-                params.investor,
-                params.pendingBeforeSCM,
-                params.queuedDepositAmountBefore,
-                params.maxMintBefore,
-                totalPaymentAssetAmount
-            );
+            _validateDepositClaimComplete(params, totalPaymentAssetAmount);
         }
     }
 
@@ -279,8 +278,21 @@ abstract contract HubTargets is BaseTargetFunctions, Properties {
     }
 
     function hub_updateSpokeManager(uint16 chainId, uint64 poolId, address manager, bool enable) public asAdmin {
+        PoolId pid = PoolId.wrap(poolId);
+        bool wasManager = spokeRegistry.manager(pid, manager);
+
         hub.updateManager{value: GAS}(
-            PoolId.wrap(poolId), chainId, ManagerKind.Spoke, CastLib.toBytes32(manager), enable, address(this)
+            pid, chainId, ManagerKind.Spoke, CastLib.toBytes32(manager), enable, address(this)
+        );
+
+        if (wasManager && !spokeRegistry.manager(pid, manager)) ghost_managerRevocations[_managerKey(pid, manager)]++;
+    }
+
+    /// @dev Non-admin actors only: the admin's role backs every other manager-gated handler
+    function hub_updateSpokeManager_clamped(uint8 actorEntropy, bool enable) public {
+        address[] memory actors = _getActors();
+        hub_updateSpokeManager(
+            CENTRIFUGE_CHAIN_ID, _getPool().raw(), actors[1 + actorEntropy % (actors.length - 1)], enable
         );
     }
 
@@ -432,6 +444,14 @@ abstract contract HubTargets is BaseTargetFunctions, Properties {
         sumOfClaimedDeposits[vault.share()] += totalPayoutShareAmount;
         userDepositProcessed[scId][assetId][actor] += totalPaymentAssetAmount;
         userCancelledDeposits[scId][assetId][actor] += cancelledAssetAmount;
+
+        // The notify is what turns hub issuance into a spoke-side `maxMint`, so it retires that much of the
+        // reserve `balanceSheet_withdrawShares_clamped` holds for not-yet-notified issuance. Floored at zero
+        // because per-investor payouts round down, leaving dust that no claim will ever retire.
+        PoolId poolId = vault.poolId();
+        uint256 unnotified = issuedHubShares[poolId][scId][assetId];
+        issuedHubShares[poolId][scId][assetId] =
+            unnotified > totalPayoutShareAmount ? unnotified - totalPayoutShareAmount : 0;
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -439,47 +459,62 @@ abstract contract HubTargets is BaseTargetFunctions, Properties {
     // ═══════════════════════════════════════════════════════════════
 
     /// @dev Validates deposit claim completion when all epochs are claimed
-    /// @param investor The investor's address as bytes32
-    /// @param maxMintBefore Maximum mint capacity before claim
+    /// @param params The pre-claim snapshot captured by `hub_notifyDeposit`
     /// @param totalPaymentAssetAmount Total assets used for payment
-    function _validateDepositClaimComplete(
-        bytes32 investor,
-        uint128 pendingBeforeSCM,
-        uint128 queuedDepositAmountBefore,
-        uint256 maxMintBefore,
-        uint128 totalPaymentAssetAmount
-    ) private {
-        _validateDepositEpochUpdate(investor);
-        _validateNoCancellationQueued(investor);
-        _validateDepositPendingDelta(investor, pendingBeforeSCM, queuedDepositAmountBefore, totalPaymentAssetAmount);
-        _validateMaxMintDecrease(maxMintBefore, totalPaymentAssetAmount);
+    function _validateDepositClaimComplete(NotifyDepositParams memory params, uint128 totalPaymentAssetAmount) private {
+        _validateDepositEpochUpdate(params.investor, params.pendingBeforeSCM == totalPaymentAssetAmount);
+        _validateNoCancellationQueued(params.investor, params.isCancellingBefore);
+        _validateDepositPendingDelta(
+            params.investor, params.pendingBeforeSCM, params.queuedDepositAmountBefore, totalPaymentAssetAmount
+        );
+        _validateMaxMintDecrease(params.maxMintBefore, totalPaymentAssetAmount);
     }
 
     /// @dev Validates that deposit epoch update occurred correctly
     /// @param investor The investor's address as bytes32
-    function _validateDepositEpochUpdate(bytes32 investor) private {
+    /// @param pendingExhausted Whether the claims consumed the investor's whole pending amount
+    /// @dev `maxDepositClaims` counts epochs up to the *issue* epoch and the claim loop walks one per iteration, so
+    ///      it lands on `nowIssueEpoch`. Only exhausting pending short-circuits `lastUpdate` to `nowDepositEpoch`.
+    ///      The two coincide until an `approveDeposits` advances the deposit epoch without a matching `issueShares`,
+    ///      after which stopping short is correct. Branching keeps an assertion live in both cases, where gating on
+    ///      `issue == deposit` would drop it for the whole unissued-epoch state space.
+    function _validateDepositEpochUpdate(bytes32 investor, bool pendingExhausted) private {
         IBaseVault vault = _getVault();
         PoolId poolId = vault.poolId();
         ShareClassId scId = vault.scId();
         AssetId assetId = spokeRegistry.vaultDetails(address(vault)).assetId;
 
         (, uint32 lastUpdate) = batchRequestManager.depositRequest(poolId, scId, assetId, investor);
-        (uint32 depositEpochId,,,) = batchRequestManager.epochId(poolId, scId, assetId);
+        (uint32 depositEpochId, uint32 issueEpochId,,) = batchRequestManager.epochId(poolId, scId, assetId);
 
-        eq(lastUpdate, depositEpochId + 1, "lastUpdate != nowDepositEpoch");
+        if (pendingExhausted) {
+            eq(lastUpdate, depositEpochId + 1, "lastUpdate != nowDepositEpoch");
+        } else {
+            eq(lastUpdate, issueEpochId + 1, "lastUpdate != nowIssueEpoch");
+        }
     }
 
     /// @dev Validates no cancellation is queued after claiming
     /// @param investor The investor's address as bytes32
-    function _validateNoCancellationQueued(bytes32 investor) private {
+    /// @dev `_postClaimUpdateQueued` — the only thing that clears a queued cancellation — runs solely when the claim
+    ///      walked all the way to `nowDepositEpoch`. Same premise as `_validateDepositEpochUpdate`: an
+    ///      `approveDeposits` without a matching `issueShares` leaves the claim short of that, and the queued
+    ///      cancellation then survives it legitimately. Assert it was consumed only when the claim got there, and
+    ///      that it was left untouched otherwise, so neither case goes unasserted.
+    function _validateNoCancellationQueued(bytes32 investor, bool isCancellingBefore) private {
         IBaseVault vault = _getVault();
         PoolId poolId = vault.poolId();
         ShareClassId scId = vault.scId();
         AssetId assetId = spokeRegistry.vaultDetails(address(vault)).assetId;
 
+        (, uint32 lastUpdate) = batchRequestManager.depositRequest(poolId, scId, assetId, investor);
         (bool isCancellingAfter,) = batchRequestManager.queuedDepositRequest(poolId, scId, assetId, investor);
 
-        t(!isCancellingAfter, "queued cancellation post claiming should not be possible");
+        if (lastUpdate == batchRequestManager.nowDepositEpoch(poolId, scId, assetId)) {
+            t(!isCancellingAfter, "queued cancellation post claiming should not be possible");
+        } else {
+            t(isCancellingAfter == isCancellingBefore, "queued cancellation changed without the claim consuming it");
+        }
     }
 
     /// @dev Validates pending deposit amount delta

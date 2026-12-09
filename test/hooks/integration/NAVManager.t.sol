@@ -15,9 +15,9 @@ import {IShareClassManager} from "../../../src/core/hub/interfaces/IShareClassMa
 import {INAVManager} from "../../../src/hooks/accounting/interfaces/INAVManager.sol";
 
 import {USD_ID} from "../../../src/deployment/Currencies.sol";
+import {StdHubPolicy} from "../../../src/policies/hub/StdHubPolicy.sol";
 import {CentrifugeIntegrationTest} from "../../integration/Integration.t.sol";
 import {IStdHubPolicy} from "../../../src/policies/hub/interfaces/IStdHubPolicy.sol";
-import {StdHubPolicy, StdHubPolicyFactory} from "../../../src/policies/hub/StdHubPolicy.sol";
 
 contract NAVManagerIntegrationTest is CentrifugeIntegrationTest {
     using CastLib for address;
@@ -458,10 +458,9 @@ contract NAVManagerPriceGuardTest is NAVManagerIntegrationTest {
     StdHubPolicy policy;
 
     function _installPolicy() internal {
-        StdHubPolicyFactory policyFactory = new StdHubPolicyFactory(hub, multiAdapter, shareClassManager);
         policy = StdHubPolicy(
             address(
-                policyFactory.newHubPolicy(
+                stdHubPolicyFactory.newHubPolicy(
                     IStdHubPolicy.Config({
                         delay: 1 days,
                         expiry: 7 days,

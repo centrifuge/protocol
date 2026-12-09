@@ -154,26 +154,15 @@ struct AdapterSettings {
     address hyperlaneIsm;
 }
 
-/// @notice Thrown when a batcher is told to wire Root but is not a ward of it, or the other way round: the
-///         deployment and the Root on the chain disagree about whether that Root was deployed by this run.
-error RootAccessMismatch();
-
 contract CoreActionBatcher {
     constructor(
         CoreReport memory report,
         ISafe protocolSafe,
         ISafe opsSafe,
         address adapterBatcher_,
-        address nonCoreBatcher_,
-        bool wireRoot
+        address nonCoreBatcher_
     ) {
         address root = address(report.root);
-
-        // False where the chain already carried its Root, which leaves everything reaching into it to
-        // `RootFixes`. Passed in rather than inferred, and checked against the ward that has to follow from
-        // it, so the two can never drift: wiring Root without the ward reverts, and skipping it while holding
-        // the ward would leave this contract a ward of Root for good
-        require(wireRoot == (report.root.wards(address(this)) == 1), RootAccessMismatch());
 
         // Rely root
         report.gateway.rely(root);
@@ -209,14 +198,14 @@ contract CoreActionBatcher {
         report.multiAdapter.rely(address(report.messageDispatcher));
         report.envoy.rely(address(report.messageDispatcher));
         report.hubHandler.rely(address(report.messageDispatcher));
-        if (wireRoot) report.root.rely(address(report.messageDispatcher));
+        report.root.rely(address(report.messageDispatcher));
 
         // Rely messageProcessor
         report.gateway.rely(address(report.messageProcessor));
         report.multiAdapter.rely(address(report.messageProcessor));
         report.hubHandler.rely(address(report.messageProcessor));
         report.envoy.rely(address(report.messageProcessor));
-        if (wireRoot) report.root.rely(address(report.messageProcessor));
+        report.root.rely(address(report.messageProcessor));
 
         // Rely spoke
         report.messageDispatcher.rely(address(report.spoke));
@@ -252,7 +241,7 @@ contract CoreActionBatcher {
 
         // Rely protocolGuardian
         report.messageDispatcher.rely(address(report.protocolGuardian));
-        if (wireRoot) report.root.rely(address(report.protocolGuardian));
+        report.root.rely(address(report.protocolGuardian));
 
         // Rely opsGuardian
         report.multiAdapter.rely(address(report.opsGuardian));
@@ -284,9 +273,7 @@ contract CoreActionBatcher {
         report.shareTokenRegistrar.file("envoy", address(report.envoy));
         report.shareTokenRegistrar.file("spokeRegistry", address(report.spokeRegistry));
 
-        // A kept Root means a previous release whose assets the launch spell replays under their old ids, so the
-        // permissionless `registerAsset` has nowhere to send until the spell has done so and filed the dispatcher
-        if (wireRoot) report.spoke.file("sender", address(report.messageDispatcher));
+        report.spoke.file("sender", address(report.messageDispatcher));
 
         report.hub.file("sender", address(report.messageDispatcher));
 
@@ -296,11 +283,9 @@ contract CoreActionBatcher {
         report.protocolGuardian.file("safe", address(protocolSafe));
 
         // Endorse methods
-        if (wireRoot) {
-            report.root.endorse(address(report.spoke));
-            // Inbound transfers mint to the handler first, which receiver-restricting hooks admit only if endorsed
-            report.root.endorse(address(report.spokeHandler));
-        }
+        report.root.endorse(address(report.spoke));
+        // Inbound transfers mint to the handler first, which receiver-restricting hooks admit only if endorsed
+        report.root.endorse(address(report.spokeHandler));
 
         // Initial configuration
         AssetId[] memory currencies = iso4217Codes();
@@ -310,7 +295,7 @@ contract CoreActionBatcher {
 
         // Other batchers
         report.multiAdapter.rely(adapterBatcher_);
-        if (wireRoot) report.root.rely(nonCoreBatcher_);
+        report.root.rely(nonCoreBatcher_);
 
         // Revoke batcher permissions
         report.gateway.deny(address(this));
@@ -334,16 +319,13 @@ contract CoreActionBatcher {
         report.hub.deny(address(this));
         report.hubHandler.deny(address(this));
 
-        if (wireRoot) report.root.deny(address(this));
+        report.root.deny(address(this));
     }
 }
 
 contract NonCoreActionBatcher {
-    constructor(NonCoreReport memory report, bool wireRoot) {
+    constructor(NonCoreReport memory report) {
         address root = address(report.core.root);
-
-        // As in `CoreActionBatcher`. The ward this checks is the one that batcher granted, under the same flag
-        require(wireRoot == (report.core.root.wards(address(this)) == 1), RootAccessMismatch());
 
         // Rely Root
         report.tokenBridge.rely(root);
@@ -409,17 +391,15 @@ contract NonCoreActionBatcher {
         report.batchRequestManager.file("hub", address(report.core.hub));
 
         // Endorse methods
-        if (wireRoot) {
-            report.core.root.endorse(address(report.asyncRequestManager));
-            report.core.root.endorse(address(report.vaultRouter));
-            report.core.root.endorse(address(report.tokenBridge));
-            // The ShareManager needs it to pull shares on the revoke path, and it is safe to grant: its only
-            // entrypoint is the envoy-gated `fromHub`, so every call matured through the hub policy, and it
-            // holds nothing between calls. What it cannot do is give the endorsement back for a stray token:
-            // `fromHub` carries only a `poolId`, so the contract has no way to tell which pool an arbitrary
-            // token belongs to, and anything sent here needs administrative recovery instead
-            report.core.root.endorse(address(report.shareManager));
-        }
+        report.core.root.endorse(address(report.asyncRequestManager));
+        report.core.root.endorse(address(report.vaultRouter));
+        report.core.root.endorse(address(report.tokenBridge));
+        // The ShareManager needs it to pull shares on the revoke path, and it is safe to grant: its only
+        // entrypoint is the envoy-gated `fromHub`, so every call matured through the hub policy, and it
+        // holds nothing between calls. What it cannot do is give the endorsement back for a stray token:
+        // `fromHub` carries only a `poolId`, so the contract has no way to tell which pool an arbitrary
+        // token belongs to, and anything sent here needs administrative recovery instead
+        report.core.root.endorse(address(report.shareManager));
 
         // Revoke batcher permissions
         report.tokenBridge.deny(address(this));
@@ -440,7 +420,7 @@ contract NonCoreActionBatcher {
 
         report.bridgeCircuitBreaker.deny(address(this));
 
-        if (wireRoot) report.core.root.deny(address(this));
+        report.core.root.deny(address(this));
     }
 }
 

@@ -404,16 +404,32 @@ abstract contract Properties is BeforeAfter, Asserts, VaultProperties {
             // Skip check if there's no active redeem request
             if (pendingRedeemRequest == 0) return;
 
-            // Skip check if no redemption has been fulfilled yet
-            if (redeemPrice == 0 && _getVault().maxWithdraw(_getActor()) == 0) {
+            // `maxWithdraw` survives a cancel and re-request, so only a recorded price marks this request fulfilled.
+            if (redeemPrice == 0) {
                 return;
             }
 
-            lte(
-                redeemPrice,
-                _after.investorsGlobals[address(_getVault())][_getActor()].maxRedeemPrice,
-                "redeemPrice > maxRedeemPrice"
-            );
+            uint256 maxRedeemPrice = _after.investorsGlobals[address(_getVault())][_getActor()].maxRedeemPrice;
+            if (redeemPrice > maxRedeemPrice) {
+                // Every redeem callback, cancel-only ones included, re-prices the residue at `maxWithdraw` over its
+                // floored share amount. That lifts the price by up to one share wei without moving any value, so the
+                // bound is taken on the residue's value rather than on the price.
+                (, uint128 maxWithdraw,,,,,,,,) = asyncRequestManager.investments(_getVault(), _getActor());
+                address asset = spokeRegistry.vaultDetails(address(_getVault())).asset;
+                uint128 residueShares = PricingLib.assetToShareAmount(
+                    _getVault().share(),
+                    asset,
+                    spokeRegistry.vaultDetails(address(_getVault())).tokenId,
+                    maxWithdraw,
+                    D18.wrap(uint128(redeemPrice)),
+                    MathLib.Rounding.Down
+                );
+                lte(
+                    maxWithdraw,
+                    _shareToAssetsAt(uint256(residueShares) + 1, D18.wrap(uint128(maxRedeemPrice))),
+                    "redeemPrice > maxRedeemPrice"
+                );
+            }
             gte(
                 redeemPrice,
                 _after.investorsGlobals[address(_getVault())][_getActor()].minRedeemPrice,
@@ -478,18 +494,18 @@ abstract contract Properties is BeforeAfter, Asserts, VaultProperties {
 
         uint256 acc;
         for (uint256 i; i < actors.length; i++) {
-            // NOTE: Accounts for scenario in which we didn't deploy the demo share class
-            if (isAsync) {
-                try vault.maxMint(actors[i]) returns (uint256 shareAmt) {
-                    acc += shareAmt;
-                } catch {}
-            }
-            try asyncRequestManager.claimableCancelRedeemRequest(vault, actors[i]) returns (uint256 shareAmt) {
-                acc += shareAmt;
-            } catch {}
+            acc += _owedEscrowShares(vault, actors[i], isAsync);
         }
 
         lte(acc, max, "account balance > max");
+    }
+
+    /// @dev Escrow shares stored as owed to `actor`: the async `maxMint` plus the claimable cancel-redeem. Read from
+    ///      storage because the vault views report 0 while the actor is restricted, though the claim is still owed.
+    function _owedEscrowShares(IBaseVault vault, address actor, bool isAsync) internal view returns (uint256 owed) {
+        (uint128 maxMint,,,,,,, uint128 claimableCancelRedeem,,) = asyncRequestManager.investments(vault, actor);
+        owed = claimableCancelRedeem;
+        if (isAsync) owed += maxMint;
     }
 
     /// @dev Property: the totalAssets of a vault is always <= actual assets in the vault
@@ -1553,28 +1569,32 @@ abstract contract Properties is BeforeAfter, Asserts, VaultProperties {
     ///         nets out `reserved`, which would double-count the reserve/unreserve queue contribution.
     ///         Invariant: total + queuedWithdrawals >= queuedDeposits
     ///         (i.e., the escrow total before the queued period was non-negative).
+    /// @dev Property: the in-flight asset queue is exactly the escrow's available movement since the last flush.
+    /// @dev Every `Spoke` entry point that queues an asset leg moves `total - reserved` by the same signed amount:
+    ///      `deposit`/`noteDeposit` and `unreserve` queue a deposit and raise available, `withdraw` and `reserve`
+    ///      queue a withdrawal and lower it, and `withdrawReserved` moves neither because it debits both legs of
+    ///      the holding. That is deliberate — `requestDeposit` pairs `noteDeposit` with `reserve` precisely so the
+    ///      two queued updates cancel — so the queue is available-denominated, not total-denominated. This is the
+    ///      in-flight counterpart of `property_hubHoldingMatchesEscrowAccounted`, which asserts the same equality
+    ///      once the queue has drained. A break means a path moved the escrow without queueing it, or queued
+    ///      without moving it.
     function property_availableGtQueued() public {
         PoolId poolId = _getPool();
         ShareClassId scId = _getShareClassId();
         // Same vault-derived keying as `property_hubHoldingMatchesEscrowAccounted`. Reading the queue at the cursor
         // while reading the escrow at `vault.asset()` does not break here, it goes vacuous (queued reads 0).
         AssetId assetId = spokeRegistry.vaultDetails(address(_getVault())).assetId;
-        address asset = _getVault().asset();
 
-        // Use holding.total (not availableBalanceOf) since reserve/unreserve
-        // affect available but don't update the queue
-        Escrow poolEscrow = Escrow(address(spoke.escrow(poolId)));
-        (uint128 total,) = poolEscrow.holding(scId, asset, 0);
-
-        // Get queued amounts (already-executed, pending hub notification)
         (uint128 queuedDeposits, uint128 queuedWithdrawals) = snapshotQueue.queuedAssets(poolId, scId, assetId);
+        (uint128 total, uint128 reserved) = Escrow(address(spoke.escrow(poolId))).holding(scId, _getVault().asset(), 0);
 
-        // total = total_before_queue + queuedDeposits - queuedWithdrawals
-        // => total_before_queue = total + queuedWithdrawals - queuedDeposits >= 0
-        gte(
-            uint256(total) + uint256(queuedWithdrawals),
-            uint256(queuedDeposits),
-            "Asset queue net exceeds prior escrow total"
+        // `deposits - withdrawals == (total - reserved) - (totalAtFlush - reservedAtFlush)`, with the negative terms
+        // moved across so every operand stays unsigned: the difference is signed under a deficit excursion.
+        eq(
+            uint256(queuedDeposits) + uint256(reserved) + uint256(ghost_totalAtLastAssetFlush[poolId][scId][assetId]),
+            uint256(queuedWithdrawals) + uint256(total)
+                + uint256(ghost_reservedAtLastAssetFlush[poolId][scId][assetId]),
+            "Asset queue net differs from escrow available movement"
         );
     }
 
@@ -1663,101 +1683,6 @@ abstract contract Properties is BeforeAfter, Asserts, VaultProperties {
         }
     }
 
-    /// @dev Property 2.7: Authorization Boundary Enforcement
-    /// @notice Ensures only authorized parties perform privileged operations
-    // function property_authorizationBoundaryEnforcement() public {
-    //     PoolId[] memory pools = _getPools();
-    //     for (uint256 i = 0; i < pools.length; i++) {
-    //         PoolId poolId = pools[i];
-
-    //         // No unauthorized operations should succeed
-    //         eq(
-    //             ghost_unauthorizedAttempts[poolKey],
-    //             0,
-    //             "Unauthorized operations succeeded"
-    //         );
-
-    //         // Check for authorization bypass
-    //         t(
-    //             !ghost_authorizationBypass[poolKey],
-    //             "Authorization checks were bypassed"
-    //         );
-
-    //         ShareClassId[] memory shareClasses = _getPoolShareClasses(poolId);
-    //         for (uint256 j = 0; j < shareClasses.length; j++) {
-    //             ShareClassId scId = shareClasses[j];
-    //             bytes32 key = keccak256(abi.encode(poolId, scId));
-
-    //             // Verify all privileged operations had proper authorization
-    //             if (ghost_privilegedOperationCount[key] > 0) {
-    //                 address lastCaller = ghost_lastAuthorizedCaller[key];
-    //                 AuthLevel recordedLevel = ghost_authorizationLevel[
-    //                     lastCaller
-    //                 ];
-
-    //                 // Must be ward or manager
-    //                 t(
-    //                     recordedLevel != AuthLevel.NONE,
-    //                     "Non-authorized address performed privileged operation"
-    //                 );
-
-    //                 // Verify authorization is still valid
-    //                 if (recordedLevel == AuthLevel.WARD) {
-    //                     eq(
-    //                         spoke.wards(lastCaller),
-    //                         1,
-    //                         "Ward authorization was revoked but operations continued"
-    //                     );
-    //                 } else if (recordedLevel == AuthLevel.MANAGER) {
-    //                     t(
-    //                         spokeRegistry.manager(poolId, lastCaller),
-    //                         "Manager authorization was revoked but operations continued"
-    //                     );
-    //                 }
-    //             }
-    //         }
-
-    //         // Check authorization consistency across all actors
-    //         address[] memory actors = _getActors();
-    //         for (uint256 k = 0; k < actors.length; k++) {
-    //             AuthLevel recordedAuth = ghost_authorizationLevel[actors[k]];
-    //             AuthLevel actualAuth = AuthLevel.NONE;
-
-    //             // Determine actual authorization level
-    //             if (spoke.wards(actors[k]) == 1) {
-    //                 actualAuth = AuthLevel.WARD;
-    //             } else if (spokeRegistry.manager(poolId, actors[k])) {
-    //                 actualAuth = AuthLevel.MANAGER;
-    //             }
-
-    //             // Recorded auth should match actual (or be higher if recently changed)
-    //             gte(
-    //                 uint256(recordedAuth),
-    //                 uint256(actualAuth),
-    //                 "Authorization level tracking fell behind actual"
-    //             );
-
-    //             // If auth changed, verify it was legitimate
-    //             if (
-    //                 ghost_authorizationChanges[actors[k]] > 0 &&
-    //                 actualAuth == AuthLevel.NONE
-    //             ) {
-    //                 // Auth was revoked - ensure no operations after revocation
-    //                 if (shareClasses.length > 0) {
-    //                     address lastOp = ghost_lastAuthorizedCaller[
-    //                         keccak256(abi.encode(poolId, shareClasses[0]))
-    //                     ];
-    //                     t(
-    //                         lastOp != actors[k] ||
-    //                             ghost_authorizationChanges[actors[k]] == 1,
-    //                         "Operations continued after authorization revoked"
-    //                     );
-    //                 }
-    //             }
-    //         }
-    //     }
-    // }
-
     /// @dev Property: authorization checks can't be bypassed
     function property_authorizationBypass() public {
         PoolId poolId = _getPool();
@@ -1789,69 +1714,36 @@ abstract contract Properties is BeforeAfter, Asserts, VaultProperties {
         }
     }
 
-    /// @dev Property: authorization changes are correctly tracked
+    /// @dev Property: once an address loses the Spoke manager role for a pool, its manager calls on that pool revert
+    /// @dev Only `balanceSheet_revokeAsRevokedManager` can falsify it: `asActor` handlers lose the prank to a view call
     function property_authorizationChange() public {
-        PoolId poolId = _getPool();
-        AuthLevel actualAuth = AuthLevel.NONE;
-
-        // Determine actual authorization level
-        if (spoke.wards(_getActor()) == 1) {
-            actualAuth = AuthLevel.WARD;
-        } else if (spokeRegistry.manager(poolId, _getActor())) {
-            actualAuth = AuthLevel.MANAGER;
-        }
-
-        // If auth changed, verify it was legitimate
-        if (ghost_authorizationChanges[_getActor()] > 0 && actualAuth == AuthLevel.NONE) {
-            // Auth was revoked - ensure no operations after revocation
-            address lastOp = ghost_lastAuthorizedCaller[keccak256(abi.encode(poolId))];
-            t(
-                lastOp != _getActor() || ghost_authorizationChanges[_getActor()] == 1,
-                "Operations continued after authorization revoked"
-            );
+        PoolId[] memory pools = _getPools();
+        address[] memory actors = _getActors();
+        for (uint256 i = 0; i < pools.length; i++) {
+            for (uint256 k = 0; k < actors.length; k++) {
+                bytes32 key = _managerKey(pools[i], actors[k]);
+                if (ghost_managerRevocations[key] > 0) {
+                    eq(ghost_managerCallsWhileRevoked[key], 0, "Manager call succeeded after the role was revoked");
+                }
+            }
         }
     }
 
     /// @dev Property 2.8: Share Transfer Restrictions
-    /// @notice Ensures transfers from endorsed contracts are blocked
+    /// @notice Endorsed contracts are never frozen and never get a membership, so the hook never blocks the protocol's
+    ///         own share movements through them
     function property_shareTransferRestrictions() public {
         PoolId[] memory pools = _getPools();
+        address[] memory endorsed = _getEndorsedContracts();
         for (uint256 i = 0; i < pools.length; i++) {
-            PoolId poolId = pools[i];
-            ShareClassId[] memory shareClasses = _getPoolShareClasses(poolId);
-
+            ShareClassId[] memory shareClasses = _getPoolShareClasses(pools[i]);
             for (uint256 j = 0; j < shareClasses.length; j++) {
-                ShareClassId scId = shareClasses[j];
-                bytes32 key = keccak256(abi.encode(poolId, scId));
-
-                // No transfers from endorsed contracts should succeed
-                eq(
-                    ghost_endorsedTransferAttempts[key] - ghost_blockedEndorsedTransfers[key],
-                    0,
-                    "Transfers from endorsed contracts were not blocked"
-                );
-
-                // Verify all valid transfers came from non-endorsed addresses
-                if (ghost_validTransferCount[key] > 0) {
-                    address lastFrom = ghost_lastTransferFrom[key];
-
-                    // Must not be endorsed contract
-                    t(!ghost_isEndorsedContract[lastFrom], "Transfer from endorsed contract was allowed");
-
-                    // Additional validation for special addresses
-                    t(lastFrom != address(spoke), "Transfer from Spoke contract was allowed");
-                    t(lastFrom != address(hub), "Transfer from Hub contract was allowed");
-                }
-
-                // Check endorsement changes didn't allow bypasses
-                address[] memory actors = _getActors();
-                for (uint256 k = 0; k < actors.length; k++) {
-                    if (ghost_endorsementChanges[actors[k]] > 0) {
-                        // If endorsement changed, verify no transfers during transition
-                        if (ghost_lastTransferFrom[key] == actors[k] && ghost_isEndorsedContract[actors[k]]) {
-                            t(false, "Transfer occurred during endorsement transition");
-                        }
-                    }
+                address token = address(spokeRegistry.shareToken(pools[i], shareClasses[j]));
+                if (token == address(0)) continue;
+                for (uint256 k = 0; k < endorsed.length; k++) {
+                    t(!fullRestrictions.isFrozen(token, endorsed[k]), "Endorsed contract is frozen");
+                    (, uint64 validUntil) = fullRestrictions.isMember(token, endorsed[k]);
+                    eq(validUntil, 0, "Endorsed contract has a membership");
                 }
             }
         }
@@ -1904,198 +1796,78 @@ abstract contract Properties is BeforeAfter, Asserts, VaultProperties {
         }
     }
 
-    /// @dev Property: Asset-Share Proportionality on Deposits
-    /// Ensures that when assets are deposited, shares are issued proportionally based on current exchange rates
-    /// This prevents unbacked share creation that could dilute existing holders
-    function property_assetShareProportionalityDeposits() public {
-        PoolId[] memory pools = _getPools();
-        for (uint256 i = 0; i < pools.length; i++) {
-            PoolId poolId = pools[i];
-            ShareClassId[] memory shareClasses = _getPoolShareClasses(poolId);
+    /// @dev Mirror of `_assertSharesProportionalToAssets` for the share-denominated direction. `mint` takes shares
+    ///      and derives the asset cost, so the bound has to run that way round too: converting the *derived* asset
+    ///      amount back into shares is unbounded when one asset unit is worth many shares, and asserting on that
+    ///      reconversion reports a violation at any coarse price (asset decimals 0 with `pricePoolPerShare = 81`
+    ///      makes 251 shares cost 1 asset unit, which reconverts to 1.2e16 shares).
+    function _assertAssetsProportionalToShares(
+        PoolId poolId,
+        ShareClassId scId,
+        AssetId assetId,
+        uint256 shares,
+        uint256 assets
+    ) internal {
+        D18 pricePerAsset = spokeRegistry.pricePoolPerAsset(poolId, scId, assetId, true);
+        D18 pricePerShare = spokeRegistry.pricePoolPerShare(poolId, scId, false);
+        if (D18.unwrap(pricePerAsset) == 0 || D18.unwrap(pricePerShare) == 0) return;
 
-            for (uint256 j = 0; j < shareClasses.length; j++) {
-                // Iterate through all tracked assets for this pool/shareClass
-                AssetId[] memory assets = _getAssetIds();
-                for (uint256 k = 0; k < assets.length; k++) {
-                    AssetId assetId = assets[k];
-                    bytes32 assetKey = keccak256(abi.encode(poolId, shareClasses[j], assetId));
+        address shareToken = address(spokeRegistry.shareToken(poolId, scId));
+        (address asset, uint256 tokenId) = spokeRegistry.idToAsset(assetId);
 
-                    // Skip if no deposit proportionality tracking occurred
-                    if (!ghost_depositProportionalityTracked[assetKey]) {
-                        continue;
-                    }
-
-                    uint256 cumulativeAssets = ghost_cumulativeAssetsDeposited[assetKey];
-                    uint256 cumulativeShares = ghost_cumulativeSharesIssuedForDeposits[assetKey];
-
-                    // Skip if no meaningful deposits occurred
-                    if (cumulativeAssets == 0) continue;
-
-                    // Skip if no shares were tracked through balanceSheet_issue handler.
-                    // Sync vault mints issue shares atomically via SyncManager (not through
-                    // the balanceSheet_issue handler), so ghost_cumulativeSharesIssuedForDeposits
-                    // stays 0 while cumulativeAssets > 0. This is a ghost tracking gap, not a bug.
-                    if (cumulativeShares == 0) continue;
-
-                    // EXACT INVARIANT: Use theoretical bounds instead of arbitrary tolerances
-                    // Fetch prices for direct PricingLib calls (handles zero prices internally)
-                    D18 pricePerAsset = spokeRegistry.pricePoolPerAsset(poolId, shareClasses[j], assetId, true);
-                    D18 pricePerShare = spokeRegistry.pricePoolPerShare(poolId, shareClasses[j], false);
-
-                    // Get real addresses for proper decimal handling
-                    address shareToken = address(spokeRegistry.shareToken(poolId, shareClasses[j]));
-                    (address asset, uint256 tokenId) = spokeRegistry.idToAsset(assetId);
-
-                    // Calculate theoretical bounds only if prices are non-zero
-                    uint256 maxTheoreticalShares = (D18.unwrap(pricePerAsset) == 0 || D18.unwrap(pricePerShare) == 0)
-                        ? 0
-                        : PricingLib.assetToShareAmount(
-                            shareToken,
-                            asset,
-                            tokenId,
-                            cumulativeAssets.toUint128(),
-                            pricePerAsset,
-                            pricePerShare,
-                            MathLib.Rounding.Up
-                        );
-                    uint256 minTheoreticalShares = (D18.unwrap(pricePerAsset) == 0 || D18.unwrap(pricePerShare) == 0)
-                        ? 0
-                        : PricingLib.assetToShareAmount(
-                            shareToken,
-                            asset,
-                            tokenId,
-                            cumulativeAssets.toUint128(),
-                            pricePerAsset,
-                            pricePerShare,
-                            MathLib.Rounding.Down
-                        );
-
-                    // Verify shares are within exact theoretical bounds only if prices are valid
-                    if (D18.unwrap(pricePerAsset) != 0 && D18.unwrap(pricePerShare) != 0) {
-                        gte(
-                            cumulativeShares,
-                            minTheoreticalShares,
-                            "Shares below minimum theoretical bound - precision loss"
-                        );
-                        lte(
-                            cumulativeShares,
-                            maxTheoreticalShares,
-                            "Shares exceed maximum theoretical bound - dilution attack"
-                        );
-                    }
-
-                    // REMOVED: Arbitrary exchange rate variance check (was 1% tolerance)
-                    // Exact relationship will be verified through conservation laws instead
-
-                    // Note: Escrow verification omitted due to stack depth constraints
-                    // The deposit/issue proportionality check is the primary validation
-                }
-            }
-        }
+        gte(
+            assets,
+            PricingLib.shareToAssetAmount(
+                shareToken, shares.toUint128(), asset, tokenId, pricePerShare, pricePerAsset, MathLib.Rounding.Down
+            ),
+            "assets charged below the shares converted at the registry price"
+        );
+        lte(
+            assets,
+            PricingLib.shareToAssetAmount(
+                shareToken, shares.toUint128(), asset, tokenId, pricePerShare, pricePerAsset, MathLib.Rounding.Up
+            ),
+            "assets charged above the shares converted at the registry price"
+        );
     }
 
-    /// @dev Property: Asset-Share Proportionality on Withdrawals
-    /// Ensures that when assets are withdrawn, they are proportional to shares revoked based on current exchange rates
-    /// This prevents extracting more value than share ownership represents and maintains fairness across redemptions
-    function property_assetShareProportionalityWithdrawals() public {
-        PoolId[] memory pools = _getPools();
-        for (uint256 i = 0; i < pools.length; i++) {
-            PoolId poolId = pools[i];
-            ShareClassId[] memory shareClasses = _getPoolShareClasses(poolId);
+    /// @dev Inline bound: `shares` is the conversion of `assets` at the registry prices, give or take the one unit
+    ///      of rounding freedom between `Down` and `Up`.
+    /// @dev Only valid where `shares` is *derived from* `assets` — i.e. the `deposit` direction. For `mint` use
+    ///      `_assertAssetsProportionalToShares`, since there the derivation runs the other way.
+    /// @dev Asserted per operation on purpose. Proportionality only holds where the protocol moves both legs in one
+    ///      call — the sync-deposit path and hub issuance. `balanceSheet_deposit` and `balanceSheet_issue` are
+    ///      independent manager operations with no protocol coupling, so accumulating them into a pair of ghosts and
+    ///      comparing the totals asserts a relation that does not exist: depositing without issuing, or issuing
+    ///      without depositing, is legal and broke the cumulative form by an unbounded margin.
+    function _assertSharesProportionalToAssets(
+        PoolId poolId,
+        ShareClassId scId,
+        AssetId assetId,
+        uint256 assets,
+        uint256 shares
+    ) internal {
+        D18 pricePerAsset = spokeRegistry.pricePoolPerAsset(poolId, scId, assetId, true);
+        D18 pricePerShare = spokeRegistry.pricePoolPerShare(poolId, scId, false);
+        if (D18.unwrap(pricePerAsset) == 0 || D18.unwrap(pricePerShare) == 0) return;
 
-            for (uint256 j = 0; j < shareClasses.length; j++) {
-                ShareClassId scId = shareClasses[j];
+        address shareToken = address(spokeRegistry.shareToken(poolId, scId));
+        (address asset, uint256 tokenId) = spokeRegistry.idToAsset(assetId);
 
-                // Iterate through all tracked assets for this pool/shareClass
-                AssetId[] memory assets = _getAssetIds();
-                for (uint256 k = 0; k < assets.length; k++) {
-                    AssetId assetId = assets[k];
-                    bytes32 assetKey = keccak256(abi.encode(poolId, scId, assetId));
-
-                    // Skip if no withdrawals tracked for this combination
-                    if (!ghost_withdrawalProportionalityTracked[assetKey]) {
-                        continue;
-                    }
-
-                    uint256 cumulativeWithdrawn = ghost_cumulativeAssetsWithdrawn[assetKey];
-                    uint256 cumulativeRevoked = ghost_cumulativeSharesRevokedForWithdrawals[assetKey];
-
-                    // Only validate if we have both withdrawals and revocations
-                    if (cumulativeWithdrawn > 0 && cumulativeRevoked > 0) {
-                        // Core Invariant 1: Get current prices for proportionality validation
-                        try spokeRegistry.pricePoolPerShare(poolId, scId, false) returns (D18 pricePerShare) {
-                            try spokeRegistry.pricePoolPerAsset(poolId, scId, assetId, true) returns (
-                                D18 pricePerAsset
-                            ) {
-                                // Skip validation if either price is 0 (uninitialized state)
-                                if (D18.unwrap(pricePerShare) == 0 || D18.unwrap(pricePerAsset) == 0) {
-                                    continue;
-                                }
-
-                                // Get real addresses for proper decimal handling
-                                address shareToken = address(spokeRegistry.shareToken(poolId, scId));
-                                (address asset, uint256 tokenId) = spokeRegistry.idToAsset(assetId);
-
-                                // Calculate theoretical bounds only if prices are non-zero
-                                uint256 maxTheoreticalAssets = (D18.unwrap(pricePerShare) == 0
-                                        || D18.unwrap(pricePerAsset) == 0)
-                                    ? 0
-                                    : PricingLib.shareToAssetAmount(
-                                        shareToken,
-                                        cumulativeRevoked.toUint128(),
-                                        asset,
-                                        tokenId,
-                                        pricePerShare,
-                                        pricePerAsset,
-                                        MathLib.Rounding.Up
-                                    );
-                                uint256 minTheoreticalAssets = (D18.unwrap(pricePerShare) == 0
-                                        || D18.unwrap(pricePerAsset) == 0)
-                                    ? 0
-                                    : PricingLib.shareToAssetAmount(
-                                        shareToken,
-                                        cumulativeRevoked.toUint128(),
-                                        asset,
-                                        tokenId,
-                                        pricePerShare,
-                                        pricePerAsset,
-                                        MathLib.Rounding.Down
-                                    );
-
-                                // Core Invariant 2: Withdrawn assets within exact theoretical bounds only if prices are
-                                // valid
-                                if (D18.unwrap(pricePerShare) != 0 && D18.unwrap(pricePerAsset) != 0) {
-                                    gte(
-                                        cumulativeWithdrawn,
-                                        minTheoreticalAssets,
-                                        "Insufficient assets withdrawn - below theoretical minimum"
-                                    );
-                                    lte(
-                                        cumulativeWithdrawn,
-                                        maxTheoreticalAssets,
-                                        "Excessive assets withdrawn - above theoretical maximum"
-                                    );
-                                }
-
-                                // Core Invariant 3: Withdrawals cannot exceed total deposits
-                                lte(
-                                    cumulativeWithdrawn,
-                                    ghost_cumulativeAssetsDeposited[assetKey],
-                                    "Withdrew more than total deposited"
-                                );
-                            } catch {
-                                // Asset price fetch failed, skip current price validation
-                            }
-                        } catch {
-                            // Share price fetch failed, skip current price validation
-                        }
-
-                        // Note: Escrow balance validation omitted due to stack depth constraints
-                        // The withdrawal/revocation proportionality check is the primary validation
-                    }
-                }
-            }
-        }
+        gte(
+            shares,
+            PricingLib.assetToShareAmount(
+                shareToken, asset, tokenId, assets.toUint128(), pricePerAsset, pricePerShare, MathLib.Rounding.Down
+            ),
+            "shares issued below the assets converted at the registry price"
+        );
+        lte(
+            shares,
+            PricingLib.assetToShareAmount(
+                shareToken, asset, tokenId, assets.toUint128(), pricePerAsset, pricePerShare, MathLib.Rounding.Up
+            ),
+            "shares issued above the assets converted at the registry price"
+        );
     }
 
     // Removed Properties - better implemented with continuous monitoring

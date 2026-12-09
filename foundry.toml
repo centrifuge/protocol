@@ -137,6 +137,9 @@ dynamic_test_linking = false # Enabling this would lead to foundry-pp/DeployHelp
 # Production builds (default profile) keep "none" for deterministic bytecode.
 bytecode_hash = "ipfs"
 cbor_metadata = true
+# Inlining every transitive source into each contract's metadata is a verification aid with no bearing on
+# fuzzing, and it dominates build-info size, which `recon-generate info` must read as one Node string (512 MB max).
+use_literal_content = false
 
 [profile.medusa]
 dynamic_test_linking = false

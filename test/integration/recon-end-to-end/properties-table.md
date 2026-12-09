@@ -51,7 +51,7 @@ Status column: ✅ holds under fuzzing · ❌ known to break, see `.claude/docs/
 | 46 | property_redeem_asset_balance_delta | user asset balance correctly changes by the same amount of assets transferred from pool escrow on redeem/withdraw | ✅ |
 | 47 | property_sum_of_balances | Sum of balances equals total supply | ✅ |
 | 48 | property_price_on_fulfillment | The price at which a user deposit is made is bounded by the price when the request was fulfilled | ✅ |
-| 49 | property_price_on_redeem | The price at which a user redemption is made is bounded by the price when the request was fulfilled | ✅ |
+| 49 | property_price_on_redeem | The price at which a user redemption is made is bounded by the price when the request was fulfilled; above the tracked max, the residue's value may exceed it by at most one share wei (a cancel-only callback re-prices the floored residue) | ✅ |
 | 50 | property_sum_of_possible_account_balances_leq_escrow | The sum of account balances is always <= the balance of the escrow | ✅ |
 | 51 | property_sum_of_possible_account_balances_leq_escrow | The sum of max claimable shares is always <= the share balance of the escrow | ✅ |
 | 52 | property_totalAssets_insolvency_only_increases | difference between totalAssets and actualAssets only increases | ✅ |
@@ -95,15 +95,15 @@ Status column: ✅ holds under fuzzing · ❌ known to break, see `.claude/docs/
 | 86 | property_assetQueueCounterConsistency | queuedAssetCounter matches the number of non-empty asset queues | ✅ |
 | 87 | property_assetCounterBounds | queuedAssetCounter does not exceed total number of tracked assets | ✅ |
 | 89 | property_nonceMonotonicity | Nonce strictly increases with each queue submission | ✅ |
-| 91 | property_availableGtQueued | The balance sheet must always have sufficient balance for queued assets | ❌ |
+| 91 | property_availableGtQueued | The in-flight asset queue net equals the escrow's available movement since the last flush | ✅ |
 | 92 | property_authorizationBypass | authorization checks can't be bypassed | ❌ |
 | 93 | property_authorizationLevel | successful authorized calls must be made by authorized accounts | ✅ |
-| 94 | property_authorizationChange | authorization changes are correctly tracked | ✅ |
-| 95 | property_shareTransferRestrictions | Transfers from endorsed contracts are blocked | ✅ |
+| 94 | property_authorizationChange | once an address loses the Spoke manager role for a pool, its manager calls on that pool revert | ✅ |
+| 95 | property_shareTransferRestrictions | endorsed contracts are never frozen and never get a membership | ✅ |
 | 96 | property_shareTokenSupplyConsistency | Total supply equals sum of all tracked balances (actors + Escrow) | ✅ |
 | 97 | property_shareTokenCountedInSupply | share token should always be included if it's been supplied | ✅ |
-| 98 | property_assetShareProportionalityDeposits | Asset-Share Proportionality on Deposits | ✅ |
-| 99 | property_assetShareProportionalityWithdrawals | Asset-Share Proportionality on Withdrawals | ✅ |
+| 98 | vault_deposit / vault_mint (sync) | Shares issued equal the assets converted at the registry price, inline per deposit | ✅ |
+| 99 | hub_issueShares | The escrow share mint equals the issuance the hub computed for the epoch | ✅ |
 | 100 | hub_issueShares | After FM performs approveDeposits and issueShares with non-zero navPerShare, the total issuance increases | ✅ |
 | 101 | hub_revokeShares | After FM performs approveRedeems and revokeShares with non-zero navPerShare, the total issuance decreases | ✅ |
 | 102 | balanceSheet_noteDeposit | Escrow.total increases by exactly the amount deposited | ✅ |
@@ -146,6 +146,9 @@ Status column: ✅ holds under fuzzing · ❌ known to break, see `.claude/docs/
 | 129 | vault_cancelDepositRequest | cancelDepositRequest absolute value should never be higher than pendingDeposit (would result in underflow) | ✅ |
 | 130 | vault_cancelRedeemRequest | After successfully calling cancelRedeemRequest for an investor, their shares are returned | ✅ |
 | 131 | vault_cancelRedeemRequest | cancelRedeemRequest absolute value should never be higher than pendingRedeem (would result in underflow) | ✅ |
+| 132 | vault_mint_asOperator | an operator's deposit claim reverts while the controller fails the escrow-to-controller transfer restriction, even though the shares go to the operator | ✅ |
+| 133 | vault_requestViews_match_manager | the ERC-7540 request views report the manager's stored request state; each claimable-cancel view reports the stored amount when the controller clears the claim's transfer restriction, 0 otherwise | ✅ |
+| 134 | hook_classifyTransfer | HOOK-1: a destination in the bridge pseudo-address range (nonzero, at most `type(uint16).max`) classifies as a crosschain transfer; any other (from, to) pair matches at most one transfer classifier | ✅ |
 
 ## Changelog
 

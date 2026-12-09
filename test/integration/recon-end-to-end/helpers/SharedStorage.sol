@@ -164,28 +164,6 @@ abstract contract SharedStorage {
     // ADDITIONAL GHOST VARIABLES
     // ═══════════════════════════════════════════════════════════════
 
-    /**
-     * @notice Tracks executed investment operations (share minting from deposits)
-     * @dev Incremented when deposits/mints result in share issuance:
-     *        - vault_deposit_sync
-     *        - hub_issue
-     */
-    mapping(address => uint256) executedInvestments;
-
-    /**
-     * @notice Tracks executed redemption operations (share burning from withdrawals)
-     * @dev Incremented when redemptions result in share burning:
-     *        - hub_revoke
-     */
-    mapping(address => uint256) executedRedemptions;
-
-    /**
-     * @notice Net share mints tracked through BalanceSheet operations
-     * @dev Incremented on issue(), decremented on revoke()
-     *      Used by: balanceSheet_issue, balanceSheet_revoke
-     */
-    mapping(address => uint256) shareMints;
-
     // Requests
     // NOTE: We need to store request data to be able to cap the values as otherwise the
     // System will enter an inconsistent state
@@ -214,10 +192,19 @@ abstract contract SharedStorage {
     mapping(ShareClassId scId => mapping(AssetId assetId => uint256)) approvedDeposits;
     mapping(ShareClassId scId => mapping(AssetId assetId => uint256)) approvedRedemptions;
 
+    /// @dev Hub issuance already minted into the pool escrow that no `notifyDeposit` has turned into a spoke-side
+    ///      `maxMint` yet. Reserved by `balanceSheet_withdrawShares_clamped`, since no per-actor claim view can see
+    ///      it during that window.
     mapping(PoolId poolId => mapping(ShareClassId scId => mapping(AssetId assetId => uint256))) issuedHubShares;
-    mapping(PoolId poolId => mapping(ShareClassId scId => uint256)) issuedBalanceSheetShares;
-    mapping(PoolId poolId => mapping(ShareClassId scId => mapping(AssetId assetId => uint256))) revokedHubShares;
-    mapping(PoolId poolId => mapping(ShareClassId scId => uint256)) revokedBalanceSheetShares;
+
+    /// @dev Escrow holding legs as of the last asset-queue flush, the baseline `property_availableGtQueued` measures
+    ///      the in-flight queue delta against. Kept as the two raw legs rather than their difference: the
+    ///      cumulative-counter design legalises `reserved > total`, so the difference is signed, and carrying both
+    ///      legs lets the property stay in unsigned arithmetic.
+    mapping(PoolId poolId => mapping(ShareClassId scId => mapping(AssetId assetId => uint128)))
+        ghost_totalAtLastAssetFlush;
+    mapping(PoolId poolId => mapping(ShareClassId scId => mapping(AssetId assetId => uint128)))
+        ghost_reservedAtLastAssetFlush;
 
     // ===============================
     // SHARE QUEUE GHOST VARIABLES
@@ -251,18 +238,10 @@ abstract contract SharedStorage {
     mapping(bytes32 => uint256) internal ghost_unauthorizedAttempts;
     mapping(bytes32 => uint256) internal ghost_privilegedOperationCount;
     mapping(bytes32 => address) internal ghost_lastAuthorizedCaller;
-    mapping(address => uint256) internal ghost_authorizationChanges;
     mapping(bytes32 => bool) internal ghost_authorizationBypass;
-
-    // ===============================
-    // TRANSFER RESTRICTION GHOST VARIABLES
-    // ===============================
-    mapping(address => bool) internal ghost_isEndorsedContract;
-    mapping(bytes32 => uint256) internal ghost_endorsedTransferAttempts;
-    mapping(bytes32 => uint256) internal ghost_blockedEndorsedTransfers;
-    mapping(bytes32 => uint256) internal ghost_validTransferCount;
-    mapping(bytes32 => address) internal ghost_lastTransferFrom;
-    mapping(address => uint256) internal ghost_endorsementChanges;
+    /// @dev Keyed by `(poolId, manager)`: Spoke manager role lost, and manager calls that succeeded while it was lost
+    mapping(bytes32 => uint256) internal ghost_managerRevocations;
+    mapping(bytes32 => uint256) internal ghost_managerCallsWhileRevoked;
 
     // ===============================
     // SUPPLY CONSISTENCY GHOST VARIABLES
@@ -274,18 +253,6 @@ abstract contract SharedStorage {
 
     // ===============================
     // ASSET PROPORTIONALITY GHOST VARIABLES
-    // ===============================
-    // Deposit proportionality tracking
-    mapping(bytes32 => uint256) internal ghost_cumulativeAssetsDeposited;
-    mapping(bytes32 => uint256) internal ghost_cumulativeSharesIssuedForDeposits;
-    mapping(bytes32 => uint256) internal ghost_depositExchangeRate;
-    mapping(bytes32 => bool) internal ghost_depositProportionalityTracked;
-
-    // Withdrawal proportionality tracking
-    mapping(bytes32 => uint256) internal ghost_cumulativeAssetsWithdrawn;
-    mapping(bytes32 => uint256) internal ghost_cumulativeSharesRevokedForWithdrawals;
-    mapping(bytes32 => bool) internal ghost_withdrawalProportionalityTracked;
-
     // ===============================
     // ESCROW SUFFICIENCY TRACKING
     // ===============================

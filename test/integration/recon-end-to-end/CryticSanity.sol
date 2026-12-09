@@ -4,11 +4,17 @@ pragma solidity ^0.8.0;
 import {TargetFunctions} from "./TargetFunctions.sol";
 
 import {D18} from "../../../src/misc/types/D18.sol";
+import {CastLib} from "../../../src/misc/libraries/CastLib.sol";
 
+import {Escrow} from "../../../src/core/spoke/Escrow.sol";
 import {PoolId} from "../../../src/core/types/PoolId.sol";
 import {AssetId} from "../../../src/core/types/AssetId.sol";
 import {ShareClassId} from "../../../src/core/types/ShareClassId.sol";
+import {IEscrow} from "../../../src/core/spoke/interfaces/IEscrow.sol";
 import {IHoldings} from "../../../src/core/hub/interfaces/IHoldings.sol";
+
+import {IFreezable} from "../../../src/token/hooks/interfaces/IFreezable.sol";
+import {IMemberlist} from "../../../src/token/hooks/interfaces/IMemberlist.sol";
 
 import {IBaseVault} from "../../../src/vaults/interfaces/IBaseVault.sol";
 import {RequestCallbackMessageLib} from "../../../src/vaults/libraries/RequestCallbackMessageLib.sol";
@@ -210,6 +216,140 @@ contract CryticSanity is Test, TargetFunctions, FoundryAsserts {
         shortcut_deposit_and_claim(1e18, 1e18, 1e18, 1e18, 0);
 
         shortcut_cancel_redeem_claim_clamped(1e18 - 1, 1e18, 0);
+    }
+
+    /// @dev The `claimableCancel*Request` views read 0 while the controller is restricted, but the cancellation is
+    /// still owed. A ghost credited from the view drops it and breaks the pending-and-queued equality.
+    function test_cancelDeposit_ghost_counts_frozen_controller() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+        shortcut_request_deposit(1e18, 1e18, 1e18, 0);
+
+        spoke_freeze();
+        vault_cancelDepositRequest();
+
+        (,,,,,, uint128 claimableCancelDeposit,,,) = asyncRequestManager.investments(_getVault(), _getActor());
+        assertEq(claimableCancelDeposit, 1e18, "cancellation owed");
+        assertEq(
+            asyncRequestManager.claimableCancelDepositRequest(_getVault(), _getActor()),
+            0,
+            "frozen view reports nothing"
+        );
+
+        property_actor_pending_and_queued_deposits();
+
+        (bool ok, bytes memory ret) = address(this).call(abi.encodeCall(this.vault_requestViews_match_manager, ()));
+        assertFalse(ok, "stateless property reverts with its sentinel");
+        assertEq(ret, abi.encodeWithSignature("Error(string)", "statelessTest"), "request views match the manager");
+    }
+
+    /// @dev The bridge pseudo-address range takes the crosschain classification alongside the `from`-only ones, while a
+    /// burn from an ordinary holder still has exactly one.
+    function test_hook_classifyTransfer_bridge_pseudo_address() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+
+        hook_classifyTransfer(address(spokeHandler), address(uint160(6)));
+        hook_classifyTransfer(address(0x10000), address(0));
+        hook_classifyTransfer(address(0x10000), address(0x20000));
+    }
+
+    /// @dev An approved operator claims part of the controller's deposit to itself, then is refused once the
+    /// controller is frozen while the operator, the receiver, is not.
+    function test_operator_mint_claim_respects_controller_restriction() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+        switch_actor(2);
+        spoke_updateMember(type(uint64).max);
+        switch_actor(1);
+        shortcut_deposit_and_notify(1e18, 1e18, 1e18, 1e18, 1);
+
+        (uint128 maxMint,,,,,,,,,) = asyncRequestManager.investments(_getVault(), _getActor());
+        assertGt(maxMint, 1, "need a claimable entitlement");
+
+        vault_setOperator(2, true);
+        vault_mint_asOperator_clamped(maxMint / 2, 2);
+
+        spoke_freeze();
+        vm.expectRevert(bytes4(keccak256("TransferNotAllowed()")));
+        this.vault_mint_asOperator(1, 2);
+    }
+
+    /// @dev An operator moves the controller's shares into a redeem request and claims the payout.
+    function test_operator_redeem_request_and_claim() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+        switch_actor(1);
+        spoke_updateMember(type(uint64).max);
+        switch_actor(0);
+        shortcut_deposit_and_claim(1e18, 1e18, 1e18, 1e18, 0);
+        vault_setOperator(1, true);
+
+        uint256 shares = IShareToken(_getVault().share()).balanceOf(_getActor());
+        vault_requestRedeem_asOperator_clamped(shares, 0, 1);
+        assertEq(asyncRequestManager.pendingRedeemRequest(_getVault(), _getActor()), shares, "operator request");
+
+        uint32 redeemEpoch = nowRedeemEpoch();
+        hub_approveRedeems(redeemEpoch, uint128(shares));
+        hub_revokeShares(redeemEpoch, 1e18);
+        hub_notifyRedeem(MAX_CLAIMS);
+
+        uint256 maxRedeem = _getVault().maxRedeem(_getActor());
+        assertGt(maxRedeem, 0, "claimable redeem");
+        vault_redeem_asOperator_clamped(maxRedeem, 1, 1);
+        assertEq(_getVault().maxRedeem(_getActor()), 0, "claimed");
+    }
+
+    /// @dev The hub's `MaxReserve` trusted call reaches `SyncManager` through the envoy and caps sync deposits.
+    function test_syncManager_trustedCall_maxReserve_caps_deposits() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, false, false);
+        shortcut_deposit_sync(1e18, 1e18);
+
+        IBaseVault vault = _getVault();
+        uint256 available = spoke.availableBalanceOf(vault.poolId(), vault.scId(), vault.asset(), 0);
+        assertGt(available, 0, "reserve holds the deposit");
+
+        syncManager_trustedCall_maxReserve_clamped(uint128(available));
+        assertEq(
+            syncManager.maxReserve(vault.poolId(), vault.scId(), vault.asset(), 0), available, "cap set via fromHub"
+        );
+        assertEq(vault.maxDeposit(_getActor()), 0, "reserve at its cap");
+    }
+
+    /// @dev A frozen controller's claimable cancel-redeem reads 0 through the vault view while the manager still stores it.
+    function test_requestViews_gate_claimableCancelRedeem_on_restriction() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+        switch_actor(1);
+        shortcut_deposit_and_claim(1e18, 1e18, 1e18, 1e18, 1);
+        vault_requestRedeem(5e17, 1);
+        vault_cancelRedeemRequest();
+        spoke_freeze();
+
+        (,,,,,,, uint128 cancelRedeem,,) = asyncRequestManager.investments(_getVault(), _getActor());
+        assertEq(cancelRedeem, 5e17, "cancellation stored");
+
+        (bool ok, bytes memory ret) = address(this).call(abi.encodeCall(this.vault_requestViews_match_manager, ()));
+        assertFalse(ok, "stateless property reverts with its sentinel");
+        assertEq(ret, abi.encodeWithSignature("Error(string)", "statelessTest"), "request views match the manager");
+    }
+
+    /// @dev The share-withdrawal clamp has to reserve a cancelled redemption the frozen controller cannot claim yet,
+    /// or the manager drains it and the claim fails once the controller is unfrozen.
+    function test_withdrawShares_clamp_reserves_frozen_cancel_redeem() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+        switch_actor(1);
+        shortcut_deposit_and_claim(1e18, 1e18, 1e18, 1e18, 1);
+
+        vault_requestRedeem(5e17, 1);
+        vault_cancelRedeemRequest();
+        spoke_freeze();
+        assertEq(asyncRequestManager.claimableCancelRedeemRequest(_getVault(), _getActor()), 0, "frozen view");
+
+        // The admin actor is the pool manager that withdraws.
+        switch_actor(0);
+        spoke_updateMember(type(uint64).max);
+        balanceSheet_withdrawShares_clamped(type(uint128).max);
+
+        switch_actor(1);
+        spoke_unfreeze();
+        assertEq(asyncRequestManager.claimableCancelRedeemRequest(_getVault(), _getActor()), 5e17, "owed again");
+        property_sum_of_possible_account_balances_leq_escrow();
     }
 
     function test_shortcut_deployNewTokenPoolAndShare_change_price() public {
@@ -757,30 +897,174 @@ contract CryticSanity is Test, TargetFunctions, FoundryAsserts {
         assertEq(_currentAssetPerShare().raw(), redeemPrice.raw(), "guard would skip even on a stable-price flow");
     }
 
-    /// @dev `property_assetShareProportionalityWithdrawals` only evaluates its bounds once a manager withdrawal and
-    /// a revoke have landed on the same (pool, share class, asset), in that order: `balanceSheet_revoke` accumulates
-    /// revoked shares only for assets a withdrawal already flagged. Across a 133M-call campaign the fuzzer never
-    /// produced that pair, so all three bounds sat unevaluated. This pins that the shortcut does produce it.
-    function test_withdraw_revoke_shortcut_opens_proportionality_gate() public {
-        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+    /// @dev Proportionality is now asserted inline on the sync-deposit path, where `SyncManager` derives the shares
+    /// from the assets in one call. This pins that the bound is actually reached and is non-vacuous: a sync deposit
+    /// at a non-unit price must issue the converted share amount, and the bound must be a real number rather than
+    /// the zero it collapses to whenever either registry price is unset.
+    function test_syncDeposit_asserts_share_proportionality() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, false, false);
 
-        IBaseVault priced = IBaseVault(_getVault());
-        transientValuation_setPrice_clamped(1e18);
-        // Without this the hub's share price stays 0, convertToShares returns 0 and the share leg is a no-op
-        hub_updateSharePrice(priced.poolId().raw(), uint128(priced.scId().raw()), 1e18);
+        IBaseVault vault = _getVault();
+        PoolId poolId = vault.poolId();
+        ShareClassId scId = vault.scId();
+        AssetId assetId = spokeRegistry.vaultDetails(address(vault)).assetId;
+
+        transientValuation_setPrice_clamped(2e18);
+        hub_updateSharePrice(poolId.raw(), uint128(scId.raw()), 2e18);
         hub_notifySharePrice_clamped();
         hub_notifyAssetPrice();
         spoke_updateMember(type(uint64).max);
 
-        shortcut_manager_withdraw_and_revoke(1e18);
+        assertTrue(D18.unwrap(spokeRegistry.pricePoolPerAsset(poolId, scId, assetId, true)) != 0, "asset price unset");
+        assertTrue(D18.unwrap(spokeRegistry.pricePoolPerShare(poolId, scId, false)) != 0, "share price unset");
 
-        IBaseVault vault = IBaseVault(_getVault());
-        bytes32 assetKey =
-            keccak256(abi.encode(vault.poolId(), vault.scId(), spokeRegistry.vaultDetails(address(vault)).assetId));
+        uint256 sharesBefore = IShareToken(vault.share()).balanceOf(_getActor());
+        vault_deposit(1e18);
+        uint256 issued = IShareToken(vault.share()).balanceOf(_getActor()) - sharesBefore;
 
-        assertTrue(ghost_withdrawalProportionalityTracked[assetKey], "withdrawal did not flag the asset as tracked");
-        assertGt(ghost_cumulativeAssetsWithdrawn[assetKey], 0, "no manager withdrawal recorded");
-        assertGt(ghost_cumulativeSharesRevokedForWithdrawals[assetKey], 0, "no revoked shares recorded");
+        assertGt(issued, 0, "sync deposit issued nothing, so the inline bound was vacuous");
+        _assertSharesProportionalToAssets(poolId, scId, assetId, 1e18, issued);
+    }
+
+    /// @dev `property_availableGtQueued` used to assume the queue legs mirror `holding.total`, which is false for
+    /// `reserve`/`unreserve`: both queue a leg while leaving `total` untouched, moving only `reserved`. This pins the
+    /// state that makes the identity non-trivial — a queue leg moving across a flush window while `total` holds still,
+    /// including through a deficit excursion where `reserved > total`. A window built from `deposit`/`withdraw` alone
+    /// would satisfy the old premise too and prove nothing.
+    function test_availableGtQueued_tracks_reserve_without_total_movement() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, false, false);
+        spoke_updateMember(type(uint64).max);
+
+        IBaseVault vault = _getVault();
+        PoolId poolId = vault.poolId();
+        ShareClassId scId = vault.scId();
+        AssetId assetId = spokeRegistry.vaultDetails(address(vault)).assetId;
+        Escrow escrow = Escrow(address(spoke.escrow(poolId)));
+
+        // Deliberately unfunded. Reserving against an empty escrow is what makes `total` too small to absorb the
+        // later unreserve, which is the shape the old premise got wrong; a funded escrow satisfies both forms.
+        balanceSheet_overReserve_clamped(0);
+
+        (uint128 total, uint128 reserved) = escrow.holding(scId, vault.asset(), 0);
+        (uint128 queuedDeposits, uint128 queuedWithdrawals) = snapshotQueue.queuedAssets(poolId, scId, assetId);
+
+        assertEq(total, 0, "reserve moved holding.total, so the window is not isolating");
+        assertGt(reserved, 0, "reserve did not move holding.reserved");
+        assertGt(queuedWithdrawals, 0, "reserve did not queue a withdrawal leg");
+        assertEq(queuedDeposits, 0, "a deposit leg moved too, so the window is not isolating");
+        assertGt(reserved, total, "deficit excursion not reached, so the signed-difference case is untested");
+
+        property_availableGtQueued();
+
+        // Unreserve is the mirror: queues a deposit leg, again without moving `total`. Against `total == 0` the old
+        // `total + queuedWithdrawals >= queuedDeposits` form fails here.
+        balanceSheet_submitQueuedAssets(0);
+        balanceSheet_unreserve_clamped(1);
+
+        (total,) = escrow.holding(scId, vault.asset(), 0);
+        (queuedDeposits, queuedWithdrawals) = snapshotQueue.queuedAssets(poolId, scId, assetId);
+
+        assertEq(total, 0, "unreserve moved holding.total, so the window is not isolating");
+        assertGt(queuedDeposits, total + queuedWithdrawals, "queued deposits do not exceed the old form's bound");
+
+        property_availableGtQueued();
+    }
+
+    /// @dev `AsyncRequestManager` converts `state.maxMint` to assets Down for `maxDeposit` but Up for `mint`, at the
+    /// same `depositPrice`, so claiming the whole allocation charges one asset unit more than `maxDeposit` advertised.
+    /// This pins that inexact state — the conversion actually having a fractional part, so `ceil != floor` — because
+    /// at an exact price both roundings agree and the strict bound would pass, proving nothing.
+    function test_asyncMaxMint_charges_one_over_maxDeposit() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+
+        IBaseVault vault = _getVault();
+        transientValuation_setPrice_clamped(1e18);
+        // A price of 3 makes 1e18 assets convert to a share amount whose reconversion is not exact.
+        hub_updateSharePrice(vault.poolId().raw(), uint128(vault.scId().raw()), 3e18);
+        hub_notifySharePrice_clamped();
+        hub_notifyAssetPrice();
+        spoke_updateMember(type(uint64).max);
+
+        vault_requestDeposit(1e18, 0);
+        transientValuation_setPrice_clamped(1e18);
+
+        uint32 depositEpoch = nowDepositEpoch();
+        hub_approveDeposits(depositEpoch, 1e18);
+        hub_issueShares(depositEpoch, 3e18);
+        hub_notifyDeposit(MAX_CLAIMS);
+
+        uint256 maxMint = vault.maxMint(_getActor());
+        uint256 maxDeposit = vault.maxDeposit(_getActor());
+        assertGt(maxMint, 0, "no claim to consume");
+
+        // `vault_maxMint` is a `statelessTest`, so it runs the mint and every assertion below it and then reverts a
+        // sentinel, rolling the claim back. That both drives the bound under test and leaves the state intact for the
+        // numeric check afterwards. An empty or assertion-shaped payload here means the bound fired.
+        (bool ok, bytes memory ret) =
+            address(this).call(abi.encodeCall(this.vault_maxMint, (uint64(0), uint32(0), maxMint)));
+        assertFalse(ok, "stateless property was expected to revert with its sentinel");
+        assertEq(
+            ret,
+            abi.encodeWithSignature("Error(string)", "statelessTest"),
+            "vault_maxMint asserted instead of passing; the payload above carries the bound that fired"
+        );
+
+        vm.prank(_getActor());
+        uint256 assets = vault.mint(maxMint, _getActor());
+
+        assertEq(assets, maxDeposit + 1, "conversion is exact here, so the Down/Up split is untested");
+    }
+
+    /// @dev `vault_maxRedeem`'s cross-unit bound compares the assets `redeem` pays out against `maxWithdraw`. It
+    /// replaced `lte(redeemAmount, maxRedeemBefore)`, which sat inside an `if (redeemAmount == maxRedeemBefore)` branch
+    /// and so could never fail. This pins the state that makes the replacement meaningful: a redeem price whose
+    /// conversion is inexact, so the payout lands strictly below `maxWithdraw` rather than exactly on it.
+    function test_maxRedeem_payout_bounded_by_maxWithdraw() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+
+        IBaseVault vault = _getVault();
+        transientValuation_setPrice_clamped(1e18);
+        hub_updateSharePrice(vault.poolId().raw(), uint128(vault.scId().raw()), 3e18);
+        hub_notifySharePrice_clamped();
+        hub_notifyAssetPrice();
+        spoke_updateMember(type(uint64).max);
+
+        vault_requestDeposit(1e18, 0);
+        transientValuation_setPrice_clamped(1e18);
+        uint32 depositEpoch = nowDepositEpoch();
+        hub_approveDeposits(depositEpoch, 1e18);
+        hub_issueShares(depositEpoch, 3e18);
+        hub_notifyDeposit(MAX_CLAIMS);
+
+        uint256 shares = vault.maxMint(_getActor());
+        vm.prank(_getActor());
+        vault.mint(shares, _getActor());
+
+        // Revoke at a different nav so the redeem price does not divide the share amount evenly.
+        vault_requestRedeem(shares, 0);
+        uint32 redeemEpoch = nowRedeemEpoch();
+        hub_approveRedeems(redeemEpoch, uint128(shares));
+        hub_revokeShares(redeemEpoch, 7e18);
+        hub_notifyRedeem(MAX_CLAIMS);
+
+        uint256 maxRedeem = vault.maxRedeem(_getActor());
+        uint256 maxWithdraw = vault.maxWithdraw(_getActor());
+        assertGt(maxRedeem, 0, "no redeemable claim");
+
+        // `statelessTest` rolls the redeem back, so the bound runs and the claim survives for the numeric check.
+        (bool ok, bytes memory ret) =
+            address(this).call(abi.encodeCall(this.vault_maxRedeem, (uint64(0), uint32(0), maxRedeem)));
+        assertFalse(ok, "stateless property was expected to revert with its sentinel");
+        assertEq(
+            ret,
+            abi.encodeWithSignature("Error(string)", "statelessTest"),
+            "vault_maxRedeem asserted instead of passing; the payload above carries the bound that fired"
+        );
+
+        vm.prank(_getActor());
+        uint256 assets = vault.redeem(maxRedeem, _getActor(), _getActor());
+
+        assertLt(assets, maxWithdraw, "payout landed exactly on maxWithdraw, so the inexact case is untested");
     }
 
     /// @dev `property_authorizationLevel` guards on `ghost_privilegedOperationCount`, which `_trackAuthorization`
@@ -843,5 +1127,248 @@ contract CryticSanity is Test, TargetFunctions, FoundryAsserts {
 
         vm.prank(_getActor());
         assertEq(_getVault().deposit(1, _getActor()), 0, "accepted but delivers nothing");
+    }
+
+    /// @dev `_handleRequestDepositFailure` tolerates an arithmetic panic only when one of the accumulators
+    /// `requestDeposit` credits is already near the `uint128` ceiling. `Spoke.reserve` queues on the *withdrawals*
+    /// leg, which is reachable while every other accumulator sits low, so the tolerance is only correct if the
+    /// exclusion reads that leg. Asserting the isolated state (rather than that the sequence reverts) is what makes
+    /// this fail if the term is dropped: a revert-only check passes either way, since the handler reverts on purpose.
+    function test_requestDeposit_overflowExclusion_sees_queued_withdrawals() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+        spoke_updateMember(type(uint64).max);
+
+        IBaseVault vault = _getVault();
+        PoolId poolId = vault.poolId();
+        ShareClassId scId = vault.scId();
+        AssetId assetId = spokeRegistry.vaultDetails(address(vault)).assetId;
+
+        uint128 residual = 1e18;
+        balanceSheet_noteDeposit(0, type(uint128).max);
+        balanceSheet_submitQueuedAssets(0);
+        balanceSheet_withdraw(0, type(uint128).max - residual);
+
+        (uint128 queuedDeposits, uint128 queuedWithdrawals) = snapshotQueue.queuedAssets(poolId, scId, assetId);
+        (uint128 escrowTotal, uint128 escrowReserved) =
+            IEscrow(_getPoolEscrowForVault(vault)).holding(scId, vault.asset(), 0);
+
+        assertEq(queuedWithdrawals, type(uint128).max - residual, "withdrawals leg is not saturated");
+        assertEq(queuedDeposits, 0, "deposits leg is saturated too, so the state is not isolating");
+        assertEq(escrowTotal, residual, "escrow total is saturated too, so the state is not isolating");
+        assertEq(escrowReserved, 0, "escrow reserved is saturated too, so the state is not isolating");
+        assertEq(batchRequestManager.pendingDeposit(poolId, scId, assetId), 0, "pending deposit is non-zero");
+
+        assertEq(
+            _maxRequestDepositAccumulator(poolId, scId, assetId, _getActor()),
+            queuedWithdrawals,
+            "overflow exclusion does not read the queued withdrawals leg"
+        );
+
+        // The request overflows that leg alone; empty revert data is the handler's shrink revert, whereas the
+        // property firing would carry an assertion payload.
+        (bool ok, bytes memory ret) =
+            address(this).call(abi.encodeCall(this.vault_requestDeposit, (uint256(residual) * 2, 0)));
+        assertFalse(ok, "requestDeposit was expected to panic on the saturated withdrawals leg");
+        assertEq(ret.length, 0, "the tolerated overflow was reported as a finding");
+    }
+
+    /// @dev A hub deposit approval mints escrow shares that only become a spoke-side `maxMint` at `notifyDeposit`.
+    /// In the window between, every per-actor claim view reads zero while the shares already sit in the escrow, so
+    /// `balanceSheet_withdrawShares_clamped` has to reserve the issuance itself or a withdrawal front-runs the
+    /// notify and drains backing for a claim that is about to exist. This pins the window state — issuance present,
+    /// `maxMint` still zero — rather than that the clamp returns some number, because a budget assertion alone
+    /// passes whenever the escrow happens to hold nothing.
+    function test_withdrawShares_clamp_reserves_unnotified_issuance() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+        spoke_updateMember(type(uint64).max);
+
+        IBaseVault vault = _getVault();
+        PoolId poolId = vault.poolId();
+        ShareClassId scId = vault.scId();
+
+        uint128 deposit = 1e18;
+        transientValuation_setPrice_clamped(1e18);
+        hub_updateSharePrice(poolId.raw(), uint128(scId.raw()), 1e18);
+        hub_notifySharePrice_clamped();
+        hub_notifyAssetPrice();
+        vault_requestDeposit(deposit, 0);
+
+        uint256 escrowSharesBefore = IShareToken(vault.share()).balanceOf(_getPoolEscrowForVault(vault));
+
+        uint32 depositEpoch = nowDepositEpoch();
+        hub_approveDeposits(depositEpoch, deposit);
+        hub_issueShares(depositEpoch, 1e18);
+
+        uint256 issued = IShareToken(vault.share()).balanceOf(_getPoolEscrowForVault(vault)) - escrowSharesBefore;
+        assertGt(issued, 0, "approval and issuance minted no escrow shares");
+        assertEq(vault.maxMint(_getActor()), 0, "maxMint already materialized, so there is no window to guard");
+        assertEq(_shareClassClaimBacking(vault), 0, "per-actor stored claims can see the issuance after all");
+        assertEq(_unnotifiedIssuance(poolId, scId), issued, "reserve does not cover the pre-notify issuance");
+
+        // With the whole escrow reserved the clamp has no budget, so the withdrawal cannot touch it.
+        uint256 escrowShares = IShareToken(vault.share()).balanceOf(_getPoolEscrowForVault(vault));
+        balanceSheet_withdrawShares_clamped(type(uint128).max);
+        assertEq(
+            IShareToken(vault.share()).balanceOf(_getPoolEscrowForVault(vault)),
+            escrowShares,
+            "clamp let a manager withdraw shares backing an unnotified issuance"
+        );
+
+        // The notify retires the reserve by converting it into a claim the other terms do see.
+        hub_notifyDeposit(MAX_CLAIMS);
+        assertEq(_unnotifiedIssuance(poolId, scId), 0, "reserve outlived the notify that retires it");
+        assertEq(_shareClassClaimBacking(vault), issued, "notified issuance did not become visible claim backing");
+    }
+
+    /// @dev A claim walks one *issued* epoch per iteration, so once an `approveDeposits` advances the deposit epoch
+    /// without a matching `issueShares`, claiming everything claimable correctly leaves `lastUpdate` at
+    /// `nowIssueEpoch` rather than `nowDepositEpoch`. This pins that divergent state — issue epoch behind deposit
+    /// epoch, pending surviving the claim — because while the two frontiers coincide the branch is untestable and
+    /// the pre-existing single-frontier assertion would have passed too.
+    function test_notifyDeposit_lastUpdate_stops_at_unissued_epoch() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+        spoke_updateMember(type(uint64).max);
+
+        IBaseVault vault = _getVault();
+        PoolId poolId = vault.poolId();
+        ShareClassId scId = vault.scId();
+        AssetId assetId = spokeRegistry.vaultDetails(address(vault)).assetId;
+
+        uint128 tranche = 1e18;
+        transientValuation_setPrice_clamped(1e18);
+        hub_updateSharePrice(poolId.raw(), uint128(scId.raw()), 1e18);
+        hub_notifySharePrice_clamped();
+        hub_notifyAssetPrice();
+        vault_requestDeposit(tranche * 2, 0);
+
+        // Approve half and issue it, then approve the rest without issuing: deposit epoch moves, issue epoch does not.
+        uint32 firstEpoch = nowDepositEpoch();
+        hub_approveDeposits(firstEpoch, tranche);
+        hub_issueShares(firstEpoch, 1e18);
+        hub_approveDeposits(nowDepositEpoch(), tranche);
+
+        (uint32 depositEpochId, uint32 issueEpochId,,) = batchRequestManager.epochId(poolId, scId, assetId);
+        assertLt(issueEpochId, depositEpochId, "issue epoch kept up, so the two frontiers cannot diverge");
+
+        hub_notifyDeposit(_maxDepositClaims());
+
+        (uint128 pending, uint32 lastUpdate) =
+            batchRequestManager.depositRequest(poolId, scId, assetId, CastLib.toBytes32(_getActor()));
+        assertGt(pending, 0, "claim exhausted pending, so it short-circuited past the case under test");
+        assertEq(lastUpdate, issueEpochId + 1, "lastUpdate did not stop at the last issued epoch");
+        assertTrue(lastUpdate != depositEpochId + 1, "frontiers coincide, so this run does not exercise the branch");
+    }
+
+    /// @dev The band *floor*, not merely non-zero, is what keeps the cancel-deposit conversions inside `uint128`: a
+    /// price of 1 reverts `claimCancelDepositRequest` with `Uint128_Overflow` long before any escrow shortfall, which
+    /// reads as the acknowledged offramp while being nothing of the sort.
+    function test_setPriceNonZero_clamped_keeps_cancel_deposit_claimable() public {
+        shortcut_deployNewTokenPoolAndShare(0, 0, false, false, true, false);
+        shortcut_deposit_and_cancel(0, 0, 0x4816cef6a7f15a122a53, 0, 0);
+
+        hub_setPriceNonZero_clamped(0);
+        hub_notifySharePrice_clamped();
+
+        IBaseVault vault = _getVault();
+        uint256 price = uint256(D18.unwrap(spokeRegistry.pricePoolPerShare(vault.poolId(), vault.scId(), false)));
+        assertGe(price, uint256(PRICE_BAND_MIN), "clamped price fell below the band floor");
+        assertLe(price, uint256(PRICE_BAND_MAX), "clamped price rose above the band ceiling");
+
+        (bool ok, bytes memory ret) =
+            address(this).call(abi.encodeCall(this.doomsday_claimCancelDepositRequest_always_claimable, ()));
+        assertFalse(ok, "stateless property was expected to revert with its sentinel");
+        assertEq(
+            ret,
+            abi.encodeWithSignature("Error(string)", "statelessTest"),
+            "claimable cancel deposit was not claimable at a banded price"
+        );
+    }
+
+    /// @dev `maxWithdraw` survives a cancel, so it cannot stand in for "the current request was fulfilled". Keying the
+    /// guard on it compared a reset `redeemPrice` against the previous cycle's tracked minimum.
+    function test_price_on_redeem_skips_unfulfilled_rerequest() public {
+        shortcut_deployNewTokenPoolAndShare(
+            0x0, 0x00000000000000000000000002fac88b2474e273820580185dece08b87cbecc8, false, false, false, false
+        );
+        shortcut_deposit_sync(0x3, 0x96506ae517293);
+        shortcut_withdraw_and_claim_clamped(
+            0x10d0730def4d1b99d35f50440a6171a6cb02ec37f99d87265b6a11,
+            0x1a8c9bac944166bc65e0,
+            0x11a2c3d622a07ed528078976c3931c3a8bdb864eb30179c841b6f5
+        );
+        vault_cancelRedeemRequest();
+        vault_requestRedeem_clamped(
+            0x13bf3f81b63c97ae75d555f100e4b66750b009d7b5059, 0x7d02768bbc655960bccc457077ae6d20e34bc54050ba0
+        );
+
+        (, uint128 maxWithdraw,, D18 redeemPrice,, uint128 pendingRedeemRequest,,,,) =
+            asyncRequestManager.investments(IBaseVault(address(_getVault())), address(_getActor()));
+        assertEq(redeemPrice.raw(), 0, "re-request already carries a fulfillment price, so the guard is untested");
+        assertGt(maxWithdraw, 0, "no residual maxWithdraw, so the old guard would have skipped anyway");
+        assertGt(pendingRedeemRequest, 0, "no active redeem request, so the property returns before the guard");
+
+        property_price_on_redeem();
+    }
+
+    /// @dev The raw `hub_approveDeposits` needs its caller to guess `nowDepositEpoch`, so the clamped variant is the
+    /// only door by which a fuzzer reaches an approve at all — and hence the only way the deposit and issue frontiers
+    /// ever diverge under fuzzing.
+    function test_approveDeposits_clamped_diverges_the_frontiers() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+        spoke_updateMember(type(uint64).max);
+
+        IBaseVault vault = _getVault();
+        PoolId poolId = vault.poolId();
+        ShareClassId scId = vault.scId();
+        AssetId assetId = spokeRegistry.vaultDetails(address(vault)).assetId;
+
+        transientValuation_setPrice_clamped(1e18);
+        hub_updateSharePrice(poolId.raw(), uint128(scId.raw()), 1e18);
+        hub_notifySharePrice_clamped();
+        hub_notifyAssetPrice();
+        vault_requestDeposit(2e18, 0);
+
+        hub_approveDeposits_clamped(type(uint32).max, type(uint128).max);
+
+        (uint32 depositEpochId, uint32 issueEpochId,,) = batchRequestManager.epochId(poolId, scId, assetId);
+        assertLt(issueEpochId, depositEpochId, "clamped approve did not diverge the deposit and issue frontiers");
+    }
+
+    function test_authorizationChange_revokedManager_probe_reaches_the_bound() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+        switch_actor(1);
+        PoolId poolId = _getPool();
+        address actor = _getActor();
+        assertTrue(actor != address(this), "actor 1 is the admin");
+
+        hub_updateSpokeManager_clamped(0, true);
+        assertTrue(spokeRegistry.manager(poolId, actor), "grant did not land");
+        hub_updateSpokeManager_clamped(0, false);
+        assertFalse(spokeRegistry.manager(poolId, actor), "revoke did not land");
+        assertEq(ghost_managerRevocations[_managerKey(poolId, actor)], 1, "revocation not recorded");
+
+        balanceSheet_revokeAsRevokedManager();
+        property_authorizationChange();
+    }
+
+    function test_shareTransferRestrictions_endorsed_cannot_be_frozen() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+
+        for (uint8 i = 0; i < 3; i++) {
+            assertTrue(root.endorsed(_getEndorsedContracts()[i]), "harness contract not endorsed");
+            vm.expectRevert(IFreezable.EndorsedUserCannotBeFrozen.selector);
+            restrictedTransfers_freezeEndorsed_clamped(i);
+        }
+        property_shareTransferRestrictions();
+    }
+
+    function test_shareTransferRestrictions_endorsed_cannot_become_members() public {
+        shortcut_deployNewTokenPoolAndShare(18, 12, false, false, true, false);
+
+        for (uint8 i = 0; i < 3; i++) {
+            vm.expectRevert(IMemberlist.EndorsedUserCannotBeUpdated.selector);
+            restrictedTransfers_updateMemberEndorsed_clamped(i, 0);
+        }
+        property_shareTransferRestrictions();
     }
 }

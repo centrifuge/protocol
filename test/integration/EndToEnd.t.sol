@@ -10,6 +10,7 @@ import {CastLib} from "../../src/misc/libraries/CastLib.sol";
 import {MathLib} from "../../src/misc/libraries/MathLib.sol";
 
 import {Hub} from "../../src/core/hub/Hub.sol";
+import {Envoy} from "../../src/core/utils/Envoy.sol";
 import {Spoke} from "../../src/core/spoke/Spoke.sol";
 import {PoolId} from "../../src/core/types/PoolId.sol";
 import {Holdings} from "../../src/core/hub/Holdings.sol";
@@ -29,6 +30,7 @@ import {ISpokePolicy} from "../../src/core/utils/interfaces/IPolicy.sol";
 import {IAdapter} from "../../src/core/messaging/interfaces/IAdapter.sol";
 import {IGateway} from "../../src/core/messaging/interfaces/IGateway.sol";
 import {ShareClassManager} from "../../src/core/hub/ShareClassManager.sol";
+import {IHubRegistry} from "../../src/core/hub/interfaces/IHubRegistry.sol";
 import {ISpokeRegistry} from "../../src/core/spoke/interfaces/ISpokeRegistry.sol";
 import {IManagerCallFromSpoke} from "../../src/core/utils/interfaces/IManagerCall.sol";
 import {IHubRequestManager} from "../../src/core/hub/interfaces/IHubRequestManager.sol";
@@ -50,7 +52,9 @@ import {RedemptionRestrictions} from "../../src/token/hooks/RedemptionRestrictio
 import {UpdateRestrictionMessageLib} from "../../src/token/hooks/libraries/UpdateRestrictionMessageLib.sol";
 
 import {ShareManager} from "../../src/managers/spoke/ShareManager.sol";
+import {SupervisorFactory} from "../../src/managers/hub/Supervisor.sol";
 import {IShareManager} from "../../src/managers/spoke/interfaces/IShareManager.sol";
+import {ISupervisor, TrustedCall} from "../../src/managers/hub/interfaces/ISupervisor.sol";
 
 import {OracleValuation} from "../../src/valuations/OracleValuation.sol";
 import {IdentityValuation} from "../../src/valuations/IdentityValuation.sol";
@@ -75,6 +79,8 @@ import {SubsidyManager} from "../../src/utils/SubsidyManager.sol";
 import {IShareToken} from "../../src/token/interfaces/IShareToken.sol";
 import {RefundEscrowFactory} from "../../src/utils/RefundEscrowFactory.sol";
 import {ShareTokenRegistrar} from "../../src/token/ShareTokenRegistrar.sol";
+import {StdHubPolicyFactory} from "../../src/policies/hub/StdHubPolicy.sol";
+import {IStdHubPolicy} from "../../src/policies/hub/interfaces/IStdHubPolicy.sol";
 import {IShareTokenRegistrar} from "../../src/token/interfaces/IShareTokenRegistrar.sol";
 
 /// End to end testing assuming two full deployments in two different chains
@@ -116,6 +122,11 @@ contract EndToEndDeployment is Test {
         Hub hub;
         HubHandler hubHandler;
         BatchRequestManager batchRequestManager;
+        Envoy envoy;
+        // Hub managers
+        SupervisorFactory supervisorFactory;
+        // Hub policies
+        StdHubPolicyFactory stdHubPolicyFactory;
         // Others
         IdentityValuation identityValuation;
         OracleValuation oracleValuation;
@@ -246,6 +257,9 @@ contract EndToEndDeployment is Test {
             hub: deployA.hub(),
             hubHandler: deployA.hubHandler(),
             batchRequestManager: deployA.batchRequestManager(),
+            envoy: deployA.envoy(),
+            supervisorFactory: deployA.supervisorFactory(),
+            stdHubPolicyFactory: deployA.stdHubPolicyFactory(),
             identityValuation: deployA.identityValuation(),
             oracleValuation: deployA.oracleValuation(),
             snapshotHook: new MockSnapshotHook()
@@ -293,7 +307,6 @@ contract EndToEndDeployment is Test {
                 txLimits: defaultTxLimits(),
                 protocolSafe: protocolSafe,
                 opsSafe: protocolSafe,
-                root: address(0),
                 delay: 0,
                 adapters: noAdaptersInput()
             }),
@@ -1260,6 +1273,84 @@ contract EndToEndUseCases is EndToEndFlows {
         assertEq(policy.enforceCalls(), 1); // the reverted attempt rolled back its increment
         assertEq(s.spokeRegistry.authorizations(id), 0); // consumed
         assertEq(s.spoke.availableBalanceOf(POOL_A, SC_1, address(s.usdc), 0), USDC_AMOUNT_1);
+    }
+
+    /// forge-config: default.isolate = true
+    function testHubPolicyWithSupervisor(bool sameChain) public {
+        uint48 delay = 1 days;
+        address operator = makeAddr("operator");
+        address sentinel = makeAddr("sentinel");
+        _configurePool(sameChain);
+
+        ISupervisor supervisor = h.supervisorFactory.newSupervisor(POOL_A, address(h.envoy));
+        IStdHubPolicy policy = h.stdHubPolicyFactory
+            .newHubPolicy(
+                IStdHubPolicy.Config({
+                    delay: delay,
+                    expiry: 7 days,
+                    escalation: 7 days,
+                    maxAbsolutePriceDelta: 0,
+                    thresholdPerSecond: 0,
+                    maxBrmPriceDeviation: type(uint128).max,
+                    onchainAccounting: false,
+                    isRestrictionUpdateInstant: false,
+                    navManager: address(0),
+                    simplePriceManager: address(0),
+                    requestManager: address(h.batchRequestManager),
+                    bridgingHook: address(0),
+                    oracleValuation: address(0),
+                    allowlist: new IStdHubPolicy.Entry[](0)
+                })
+            );
+
+        // Wired before the policy is installed, so none of it waits for an authorization
+        vm.startPrank(FM);
+        h.hub.updateHubManager(POOL_A, operator, true);
+        h.hub.updateHubManager(POOL_A, address(supervisor), true);
+        h.hub
+            .managerCall(
+                POOL_A,
+                h.centrifugeId,
+                address(supervisor).toBytes32(),
+                abi.encode(TrustedCall.AddSentinel, sentinel),
+                0,
+                0,
+                REFUND
+            );
+        h.hub.setPolicy(POOL_A, policy);
+        vm.stopPrank();
+        assertTrue(supervisor.sentinels(sentinel));
+
+        bytes32 registrar = address(s.shareTokenRegistrar).toBytes32();
+        bytes memory setHook =
+            abi.encode(uint8(IShareTokenRegistrar.RegistrarCall.SetHook), SC_1, address(s.fullRestrictionsHook));
+        bytes memory call = abi.encodeCall(IHub.managerCall, (POOL_A, s.centrifugeId, registrar, setHook, 0, 0, REFUND));
+        uint256 value = sameChain ? 0 : GAS;
+        vm.deal(FM, 1 ether);
+
+        vm.prank(operator);
+        h.hub.initiateAuthorization(POOL_A, call);
+        vm.prank(sentinel);
+        supervisor.cancelAuthorization(call);
+
+        skip(delay);
+        vm.prank(FM);
+        vm.expectRevert(IHubRegistry.Unauthorized.selector);
+        h.hub.managerCall{value: value}(POOL_A, s.centrifugeId, registrar, setHook, 0, 0, REFUND);
+
+        vm.prank(operator);
+        h.hub.initiateAuthorization(POOL_A, call);
+
+        vm.prank(FM);
+        vm.expectRevert(IHubRegistry.Unauthorized.selector);
+        h.hub.managerCall{value: value}(POOL_A, s.centrifugeId, registrar, setHook, 0, 0, REFUND);
+
+        skip(delay);
+        vm.prank(FM);
+        h.hub.managerCall{value: value}(POOL_A, s.centrifugeId, registrar, setHook, 0, 0, REFUND);
+
+        IShareToken shareToken = IShareToken(address(s.spokeRegistry.shareToken(POOL_A, SC_1)));
+        assertEq(shareToken.hook(), address(s.fullRestrictionsHook));
     }
 
     /// forge-config: default.isolate = true

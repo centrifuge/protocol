@@ -37,6 +37,7 @@ import {RedemptionRestrictions} from "../../src/token/hooks/RedemptionRestrictio
 import {QueueManager} from "../../src/managers/spoke/QueueManager.sol";
 import {ShareManager} from "../../src/managers/spoke/ShareManager.sol";
 import {OnOffRampFactory} from "../../src/managers/spoke/OnOffRamp.sol";
+import {SupervisorFactory} from "../../src/managers/hub/Supervisor.sol";
 import {ScriptHelpers} from "../../src/managers/spoke/ScriptHelpers.sol";
 import {AccountingToken} from "../../src/managers/spoke/AccountingToken.sol";
 import {FlashLoanHelper} from "../../src/managers/spoke/FlashLoanHelper.sol";
@@ -58,7 +59,6 @@ import {SyncDepositVaultFactory} from "../../src/vaults/factories/SyncDepositVau
 
 import {VmSafe} from "forge-std/Vm.sol";
 
-import {RootFixes} from "../../src/deployment/RootFixes.sol";
 import {TokenBridge} from "../../src/bridge/TokenBridge.sol";
 import {SubsidyManager} from "../../src/utils/SubsidyManager.sol";
 import {AxelarAdapter} from "../../src/adapters/AxelarAdapter.sol";
@@ -68,6 +68,7 @@ import {HyperlaneAdapter} from "../../src/adapters/HyperlaneAdapter.sol";
 import {LayerZeroAdapter} from "../../src/adapters/LayerZeroAdapter.sol";
 import {RefundEscrowFactory} from "../../src/utils/RefundEscrowFactory.sol";
 import {ShareTokenRegistrar} from "../../src/token/ShareTokenRegistrar.sol";
+import {StdHubPolicyFactory} from "../../src/policies/hub/StdHubPolicy.sol";
 import {
     CoreReport,
     CoreActionBatcher,
@@ -121,9 +122,6 @@ struct DeployerInput {
     uint8[32] txLimits;
     ISafe protocolSafe;
     ISafe opsSafe;
-    // Both reach init code, so both have to come out the same in either gate phase. `delay` is what a fresh
-    // Root is deployed with, and is ignored where one is kept
-    address root;
     uint256 delay;
     AdaptersInput adapters;
 }
@@ -190,6 +188,9 @@ contract FullDeployer is GatedDeployer {
     NAVManager public navManager;
     SimplePriceManager public simplePriceManager;
 
+    SupervisorFactory public supervisorFactory;
+    StdHubPolicyFactory public stdHubPolicyFactory;
+
     ChainlinkAdapter chainlinkAdapter;
     AxelarAdapter axelarAdapter;
     LayerZeroAdapter layerZeroAdapter;
@@ -200,8 +201,6 @@ contract FullDeployer is GatedDeployer {
     StandbyAdapter axelarStandby;
     StandbyAdapter chainlinkStandby;
     StandbyAdapter hyperlaneStandby;
-
-    RootFixes public rootFixes;
 
     CoreActionBatcher public coreBatcher;
     NonCoreActionBatcher public nonCoreBatcher;
@@ -240,12 +239,7 @@ contract FullDeployer is GatedDeployer {
 
             _deployProtocol(input);
             (bytes32[] memory salts, bytes32[] memory initCodeHashes) = _queuedCommitment();
-
-            // Carried across the rollback in memory, as the commitment is, so that a validating run can still
-            // name the one address it leaves work behind at
-            address rootFixes_ = address(rootFixes);
             vm.revertToState(snapshot);
-            rootFixes = RootFixes(rootFixes_);
 
             if (bracketed) vm.startBroadcast();
 
@@ -280,14 +274,7 @@ contract FullDeployer is GatedDeployer {
                 V_LATEST,
                 abi.encodePacked(
                     type(CoreActionBatcher).creationCode,
-                    abi.encode(
-                        coreReport(),
-                        input.protocolSafe,
-                        input.opsSafe,
-                        adapterBatcherAddr,
-                        nonCoreBatcherAddr,
-                        input.root == address(0)
-                    )
+                    abi.encode(coreReport(), input.protocolSafe, input.opsSafe, adapterBatcherAddr, nonCoreBatcherAddr)
                 )
             )
         );
@@ -297,9 +284,7 @@ contract FullDeployer is GatedDeployer {
             submitUnreported(
                 "nonCoreBatcher",
                 V_LATEST,
-                abi.encodePacked(
-                    type(NonCoreActionBatcher).creationCode, abi.encode(nonCoreReport(), input.root == address(0))
-                )
+                abi.encodePacked(type(NonCoreActionBatcher).creationCode, abi.encode(nonCoreReport()))
             )
         );
 
@@ -313,14 +298,6 @@ contract FullDeployer is GatedDeployer {
             adapterBatchers.push(
                 AdapterActionBatcher(
                     submitUnreported(_adapterBatcherName(i), V_LATEST, _adapterBatcherInitCode(input, i, next))
-                )
-            );
-        }
-
-        if (input.root != address(0)) {
-            rootFixes = RootFixes(
-                submitUnreported(
-                    "rootFixes", V_LATEST, abi.encodePacked(type(RootFixes).creationCode, abi.encode(nonCoreReport()))
                 )
             );
         }
@@ -369,9 +346,7 @@ contract FullDeployer is GatedDeployer {
         address tokenBridgeAddr = gatedAddress("tokenBridge", V3_3);
 
         // Admin
-        root = input.root != address(0)
-            ? _existingRoot(input.root)
-            : Root(submit("root", V3_3, abi.encodePacked(type(Root).creationCode, abi.encode(input.delay, batcher))));
+        root = Root(submit("root", V3_3, abi.encodePacked(type(Root).creationCode, abi.encode(input.delay, batcher))));
 
         gasService = GasService(
             submit(
@@ -523,17 +498,6 @@ contract FullDeployer is GatedDeployer {
         );
     }
 
-    /// @dev Taken as it stands: its delay, wards and endorsements are whatever governance left them.
-    ///      Registered anyway, so `REPLACE` keeps the entry rather than dropping it, and with no version, so
-    ///      the registry keeps the version and block number already recorded against that address.
-    function _existingRoot(address root_) internal returns (Root) {
-        require(root_.code.length > 0, "The root passed in is not a deployed contract");
-
-        register("root", root_, "");
-
-        return Root(root_);
-    }
-
     function _deployNonCore(address batcher, DeployerInput memory input) internal {
         refundEscrowFactory = RefundEscrowFactory(
             submit(
@@ -676,15 +640,14 @@ contract FullDeployer is GatedDeployer {
             submit("accountingToken", V3_3, abi.encodePacked(type(AccountingToken).creationCode, abi.encode(envoy)))
         );
 
-        // Timelock is immutable and matches the protocol delay, read off the Root in use rather than off the
-        // input: a kept Root keeps whatever delay governance left it. Per-pool stewards and MultiAdapter
+        // Timelock is immutable and matches the protocol delay. Per-pool stewards and MultiAdapter
         // manager registration are operational (governance) steps, so no deploy-time wiring is needed.
         adapterFailover = AdapterFailover(
             submit(
                 "adapterFailover",
                 V3_3,
                 abi.encodePacked(
-                    type(AdapterFailover).creationCode, abi.encode(envoy, multiAdapter, uint64(root.delay()))
+                    type(AdapterFailover).creationCode, abi.encode(envoy, multiAdapter, uint64(input.delay))
                 )
             )
         );
@@ -774,6 +737,20 @@ contract FullDeployer is GatedDeployer {
                 "simplePriceManager",
                 V3_3,
                 abi.encodePacked(type(SimplePriceManager).creationCode, abi.encode(hub, address(navManager)))
+            )
+        );
+
+        supervisorFactory = SupervisorFactory(
+            submit("supervisorFactory", V3_3, abi.encodePacked(type(SupervisorFactory).creationCode, abi.encode(hub)))
+        );
+
+        stdHubPolicyFactory = StdHubPolicyFactory(
+            submit(
+                "stdHubPolicyFactory",
+                V3_3,
+                abi.encodePacked(
+                    type(StdHubPolicyFactory).creationCode, abi.encode(hub, multiAdapter, shareClassManager)
+                )
             )
         );
 
