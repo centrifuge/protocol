@@ -66,7 +66,7 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         try IAsyncVault(address(vault)).requestDeposit(assets, to, _getActor()) {
             _handleRequestDepositSuccess(vault, poolId, scId, assetId, to, assets, prevDeposits, prevWithdrawals);
         } catch (bytes memory reason) {
-            _handleRequestDepositFailure(poolId, scId, assetId, assets, reason);
+            _handleRequestDepositFailure(poolId, scId, assetId, to, assets, reason);
         }
     }
 
@@ -104,26 +104,13 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         PoolId poolId,
         ShareClassId scId,
         AssetId assetId,
+        address controller,
         uint256 assets,
         bytes memory reason
     ) private {
-        // precondition: check that it wasn't an overflow because we only care about underflow. `requestDeposit`
-        // credits four independent uint128 accumulators, so all of them have to be excluded. The escrow holding
-        // total and the gross queued-deposit leg are two an admin `noteDeposit` can drive to the uint128
-        // ceiling on its own, without `pendingDeposit` moving at all; a later `balanceSheet_withdraw` drains the
-        // holding total again while the gross queued leg stays saturated. The escrow `reserved` leg is the fourth:
-        // `balanceSheet_overReserve_clamped` reserves past `available` by design, which on a saturated holding
-        // leaves single-digit headroom, and `requestDeposit` then reserves the requested assets on top.
-        uint128 pendingDeposit = batchRequestManager.pendingDeposit(poolId, scId, assetId);
-        IBaseVault vault = _getVault();
-        (uint128 escrowTotal, uint128 escrowReserved) =
-            IEscrow(_getPoolEscrowForVault(vault)).holding(scId, vault.asset(), 0);
-        (uint128 queuedDeposits,) = snapshotQueue.queuedAssets(poolId, scId, assetId);
-
-        bool wouldOverflow = uint256(pendingDeposit) + assets >= uint256(type(uint128).max)
-            || uint256(escrowTotal) + assets > uint256(type(uint128).max)
-            || uint256(escrowReserved) + assets > uint256(type(uint128).max)
-            || uint256(queuedDeposits) + assets > uint256(type(uint128).max);
+        // precondition: only underflow is a finding, so every accumulator the request credits has to be excluded.
+        bool wouldOverflow = uint256(_maxRequestDepositAccumulator(poolId, scId, assetId, controller)) + assets
+            >= uint256(type(uint128).max);
 
         if (!wouldOverflow) {
             bool arithmeticRevert = checkError(reason, Panic.arithmeticPanic);
@@ -135,6 +122,44 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         require(false);
     }
 
+    /// @dev Largest `uint128` accumulator that `requestDeposit` credits, in call order:
+    ///      `AsyncInvestmentState.pendingDepositRequest`, then the batch manager's `UserOrder.pending` /
+    ///      `QueuedOrder.amount` (mutually exclusive) and `pendingDeposit`, then `PoolEscrow.Holding.{total,
+    ///      reserved}` and both legs of `AssetQueueAmount`. Enumerated from the source: growing this from campaign
+    ///      evidence instead re-litigates the same fix once per missing leg. `PoolEscrow.reservedBy` is omitted
+    ///      deliberately — `Holding.reserved` is the sum over its keys, so it saturates no later.
+    ///      `ShareQueueAmount.queuedAssetCounter` is a `uint32` bumped only while both asset legs are zero.
+    function _maxRequestDepositAccumulator(PoolId poolId, ShareClassId scId, AssetId assetId, address controller)
+        internal
+        view
+        returns (uint128 max_)
+    {
+        IBaseVault vault = _getVault();
+        bytes32 investor = controller.toBytes32();
+
+        max_ = uint128(asyncRequestManager.pendingDepositRequest(vault, controller));
+        max_ = _maxUint128(max_, batchRequestManager.pendingDeposit(poolId, scId, assetId));
+
+        (uint128 userPending,) = batchRequestManager.depositRequest(poolId, scId, assetId, investor);
+        max_ = _maxUint128(max_, userPending);
+
+        (, uint128 queuedAmount) = batchRequestManager.queuedDepositRequest(poolId, scId, assetId, investor);
+        max_ = _maxUint128(max_, queuedAmount);
+
+        (uint128 escrowTotal, uint128 escrowReserved) =
+            IEscrow(_getPoolEscrowForVault(vault)).holding(scId, vault.asset(), 0);
+        max_ = _maxUint128(max_, escrowTotal);
+        max_ = _maxUint128(max_, escrowReserved);
+
+        (uint128 queuedDeposits, uint128 queuedWithdrawals) = snapshotQueue.queuedAssets(poolId, scId, assetId);
+        max_ = _maxUint128(max_, queuedDeposits);
+        max_ = _maxUint128(max_, queuedWithdrawals);
+    }
+
+    function _maxUint128(uint128 a, uint128 b) private pure returns (uint128) {
+        return a > b ? a : b;
+    }
+
     function vault_requestDeposit_clamped(uint256 assets, uint256 toEntropy) public {
         assets = between(assets, 0, MockERC20(_getVault().asset()).balanceOf(_getActor()));
 
@@ -143,6 +168,10 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
 
     /// @dev Property: sender or recipient can't be frozen for requested redemption
     function vault_requestRedeem(uint256 shares, uint256 toEntropy) public updateGhostsWithType(OpType.REQUEST_REDEEM) {
+        _requestRedeemAs(shares, toEntropy, _getActor());
+    }
+
+    function _requestRedeemAs(uint256 shares, uint256 toEntropy, address caller) private {
         address to = _getRandomActor(toEntropy); // TODO: donation / changes
         IBaseVault vault = _getVault();
         _captureShareQueueState(vault.poolId(), vault.scId());
@@ -151,7 +180,7 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         IShareToken(vault.share()).approve(address(_getVault()), shares);
 
         // NOTE: external calls above so need to prank directly here
-        vm.prank(_getActor());
+        vm.prank(caller);
         try IAsyncVault(address(_getVault())).requestRedeem(shares, to, _getActor()) {
             // ghost tracking
             ghost_lastRedeemRequestController = to;
@@ -182,6 +211,16 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
 
     // === CANCEL === //
 
+    /// @dev The cancel ghosts read storage: the `claimableCancel*Request` views report 0 while the controller is
+    ///      restricted, though the cancellation is still owed.
+    function _storedClaimableCancelDeposit(IBaseVault vault, address controller) private view returns (uint256 assets) {
+        (,,,,,, assets,,,) = asyncRequestManager.investments(vault, controller);
+    }
+
+    function _storedClaimableCancelRedeem(IBaseVault vault, address controller) private view returns (uint256 shares) {
+        (,,,,,,, shares,,) = asyncRequestManager.investments(vault, controller);
+    }
+
     /// @dev Property: after successfully calling cancelDepositRequest for an investor, their
     /// depositRequest[..].lastUpdate equals the current nowDepositEpoch
     /// @dev Property: after successfully calling cancelDepositRequest for an investor, their depositRequest[..].pending
@@ -207,7 +246,7 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
             (depositEpochId,,,) = batchRequestManager.epochId(poolId, scId, assetId);
         }
 
-        uint256 pendingCancelBefore = IAsyncVault(address(vault)).claimableCancelDepositRequest(REQUEST_ID, controller);
+        uint256 pendingCancelBefore = _storedClaimableCancelDeposit(vault, controller);
 
         // Capture escrow share balance before cancellation
         uint256 escrowSharesBefore = IShareToken(vault.share()).balanceOf(_getPoolEscrowForVault(vault));
@@ -246,7 +285,7 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         uint256 pendingCancelBefore,
         uint256 escrowSharesBefore
     ) private {
-        uint256 pendingCancelAfter = IAsyncVault(address(vault)).claimableCancelDepositRequest(REQUEST_ID, controller);
+        uint256 pendingCancelAfter = _storedClaimableCancelDeposit(vault, controller);
 
         // Capture escrow share balance after cancellation and update ghost if shares were removed
         {
@@ -314,16 +353,14 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
 
         (uint128 pendingBefore, uint32 lastUpdateBefore) =
             batchRequestManager.redeemRequest(poolId, scId, assetId, controller.toBytes32());
-        uint256 pendingCancelBefore =
-            IAsyncVault(address(_getVault())).claimableCancelRedeemRequest(REQUEST_ID, controller);
+        uint256 pendingCancelBefore = _storedClaimableCancelRedeem(vault, controller);
 
         vm.prank(controller);
         try IAsyncVault(address(_getVault())).cancelRedeemRequest(REQUEST_ID, controller) {
             (, uint32 lastUpdateAfter) =
                 batchRequestManager.redeemRequest(poolId, scId, assetId, controller.toBytes32());
             (,, uint32 redeemEpochId,) = batchRequestManager.epochId(poolId, scId, assetId);
-            uint256 pendingCancelAfter =
-                IAsyncVault(address(_getVault())).claimableCancelRedeemRequest(REQUEST_ID, controller);
+            uint256 pendingCancelAfter = _storedClaimableCancelRedeem(vault, controller);
 
             // update ghosts
             // cancelled pending increases since it's a queued request
@@ -384,6 +421,76 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         console2.log("Balance change:", shareBalanceAfter - shareBalanceBefore);
     }
 
+    // === OPERATORS === //
+
+    function vault_setOperator(uint256 operatorEntropy, bool approved)
+        public
+        updateGhostsWithType(OpType.ADMIN)
+        asActor
+    {
+        _getVault().setOperator(_getRandomActor(operatorEntropy), approved);
+    }
+
+    function vault_requestRedeem_asOperator(uint256 shares, uint256 toEntropy, uint256 operatorEntropy)
+        public
+        updateGhostsWithType(OpType.REQUEST_REDEEM)
+    {
+        _requestRedeemAs(shares, toEntropy, _approvedOperator(operatorEntropy));
+    }
+
+    function vault_requestRedeem_asOperator_clamped(uint256 shares, uint256 toEntropy, uint256 operatorEntropy) public {
+        shares = between(shares, 0, IShareToken(_getVault().share()).balanceOf(_getActor()));
+        vault_requestRedeem_asOperator(shares, toEntropy, operatorEntropy);
+    }
+
+    function vault_redeem_asOperator(uint256 shares, uint256 toEntropy, uint256 operatorEntropy)
+        public
+        updateGhostsWithType(OpType.REMOVE)
+    {
+        _redeemAs(shares, toEntropy, _approvedOperator(operatorEntropy));
+    }
+
+    function vault_redeem_asOperator_clamped(uint256 shares, uint256 toEntropy, uint256 operatorEntropy) public {
+        shares = between(shares, 0, _getVault().maxRedeem(_getActor()));
+        vault_redeem_asOperator(shares, toEntropy, operatorEntropy);
+    }
+
+    /// @dev Property: an operator's deposit claim reverts while the controller fails the escrow-to-controller
+    ///      restriction, even though the shares go to the operator. Every self-claim has receiver == controller,
+    ///      where this check cannot differ from the share transfer's own.
+    function vault_mint_asOperator(uint256 shares, uint256 operatorEntropy) public updateGhostsWithType(OpType.ADD) {
+        IBaseVault vault = _getVault();
+        require(Helpers.isAsyncVault(address(vault)));
+        address controller = _getActor();
+        address operator = _approvedOperator(operatorEntropy);
+
+        address escrow = _getPoolEscrowForVault(vault);
+        IShareToken share = IShareToken(vault.share());
+        bool controllerCleared = share.checkTransferRestriction(escrow, controller, shares);
+        uint256 operatorBefore = share.balanceOf(operator);
+        uint256 escrowBefore = share.balanceOf(escrow);
+
+        vm.prank(operator);
+        IAsyncVault(address(vault)).mint(shares, operator, controller);
+
+        t(controllerCleared || shares == 0, "operator claim bypassed the controller's transfer restriction");
+        eq(share.balanceOf(operator) - operatorBefore, shares, "operator mint: receiver delta != shares");
+        eq(escrowBefore - share.balanceOf(escrow), shares, "operator mint: escrow delta != shares");
+    }
+
+    /// @dev Bounded by the stored `maxMint`, not the `maxMint` view, which reads 0 for a restricted controller and
+    ///      would hide exactly the case the property is about.
+    function vault_mint_asOperator_clamped(uint256 shares, uint256 operatorEntropy) public {
+        (uint128 maxMint,,,,,,,,,) = asyncRequestManager.investments(_getVault(), _getActor());
+        vault_mint_asOperator(between(shares, 0, maxMint), operatorEntropy);
+    }
+
+    /// @dev A second actor the current actor has approved as its operator; prunes the call otherwise.
+    function _approvedOperator(uint256 operatorEntropy) private view returns (address operator) {
+        operator = _getRandomActor(operatorEntropy);
+        require(operator != _getActor() && _getVault().isOperator(_getActor(), operator));
+    }
+
     function vault_deposit(uint256 assets) public updateGhostsWithType(OpType.ADD) {
         // check if vault is sync or async
         bool isAsyncVault = Helpers.isAsyncVault(address(_getVault()));
@@ -440,7 +547,6 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
                 sumOfClaimedDeposits[vault.share()] += (pendingBefore - pendingAfter);
             }
 
-            executedInvestments[vault.share()] += shares;
             ghost_netSharePosition[keccak256(abi.encode(vault.poolId(), vault.scId()))] += int256(uint256(shares)); // encodes the share key; not state variable because of stack too deep
 
             sumOfSyncDepositsAsset[vault.asset()] += assets;
@@ -452,10 +558,9 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
                     vault.scId()
                 ][spokeRegistry.vaultDetails(address(vault)).assetId][_getActor()] += assets;
 
-            // Track cumulative assets deposited for withdrawal proportionality property
-            AssetId assetId = spokeRegistry.vaultDetails(address(vault)).assetId;
-            bytes32 assetKey = keccak256(abi.encode(vault.poolId(), vault.scId(), assetId));
-            ghost_cumulativeAssetsDeposited[assetKey] += assets;
+            _assertSharesProportionalToAssets(
+                vault.poolId(), vault.scId(), spokeRegistry.vaultDetails(address(vault)).assetId, assets, shares
+            );
         }
 
         // Bal after
@@ -560,16 +665,17 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
             if (pendingBefore >= pendingAfter) {
                 sumOfClaimedDeposits[vault.share()] += (pendingBefore - pendingAfter);
             }
-            executedInvestments[vault.share()] += shares;
-
-            // Track cumulative assets deposited for withdrawal proportionality property
-            AssetId assetId = spokeRegistry.vaultDetails(address(vault)).assetId;
-            bytes32 assetKey = keccak256(abi.encode(vault.poolId(), vault.scId(), assetId));
-            ghost_cumulativeAssetsDeposited[assetKey] += assets;
+            _assertAssetsProportionalToShares(
+                vault.poolId(), vault.scId(), spokeRegistry.vaultDetails(address(vault)).assetId, shares, assets
+            );
         }
     }
 
     function vault_redeem(uint256 shares, uint256 toEntropy) public updateGhostsWithType(OpType.REMOVE) {
+        _redeemAs(shares, toEntropy, _getActor());
+    }
+
+    function _redeemAs(uint256 shares, uint256 toEntropy, address caller) private {
         IBaseVault vault = _getVault();
         _captureShareQueueState(vault.poolId(), vault.scId());
 
@@ -582,7 +688,7 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         uint256 tokenEscrowB4 = MockERC20(_getVault().asset()).balanceOf(escrow);
 
         // NOTE: external calls above so need to prank directly here
-        vm.prank(_getActor());
+        vm.prank(caller);
         uint256 assets = _getVault().redeem(shares, to, _getActor());
 
         // NOTE: vault.redeem() does NOT call spoke.revoke() - it only transfers assets from escrow

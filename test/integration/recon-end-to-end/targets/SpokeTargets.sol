@@ -153,7 +153,7 @@ abstract contract SpokeTargets is BaseTargetFunctions, Properties {
     function spoke_linkVault(address vault) public updateGhosts asAdmin {
         VaultDetails memory vd = spokeRegistry.vaultDetails(vault);
 
-        spokeRegistry.linkVault(vd.poolId, vd.scId, vd.assetId, vault);
+        spokeHandler.updateVault(vd.poolId, vd.scId, vd.assetId, vault, VaultUpdateKind.Link, bytes(""));
 
         if (vd.tokenId == 0) {
             shareTokenRegistrar.fromHub(
@@ -172,7 +172,7 @@ abstract contract SpokeTargets is BaseTargetFunctions, Properties {
         address vault = address(_getVault());
         VaultDetails memory vd = spokeRegistry.vaultDetails(vault);
 
-        spokeRegistry.unlinkVault(vd.poolId, vd.scId, vd.assetId, vault);
+        spokeHandler.updateVault(vd.poolId, vd.scId, vd.assetId, vault, VaultUpdateKind.Unlink, bytes(""));
 
         if (vd.tokenId == 0) {
             shareTokenRegistrar.fromHub(
@@ -198,8 +198,26 @@ abstract contract SpokeTargets is BaseTargetFunctions, Properties {
     }
 
     // NOTE: in e2e tests, these get called as callbacks in notifyAssetPrice and notifySharePrice
+    /// @dev `internal` (reproducer-only), mirroring `balanceSheet_reserve`: a price far below the band overflows
+    ///      `uint128` inside the claim conversions, surfacing as an unclaimable cancel-deposit rather than as
+    ///      anything about the protocol. Every price entry point is banded for the same reason.
+    function spoke_updatePricePoolPerShare_clamped(uint128 price, uint64 computedAt) public {
+        spoke_updatePricePoolPerShare(_clampToPriceBand(price), _clampComputedAt(computedAt));
+    }
+
+    /// @dev `SpokeRegistry` rejects a `computedAt` ahead of the clock or behind either stored price, so a raw
+    ///      `uint64` almost always reverted and the price surface went unexplored.
+    function _clampComputedAt(uint64 computedAt) internal view returns (uint64) {
+        PoolId poolId = _getPool();
+        ShareClassId scId = _getShareClassId();
+        uint64 shareAt = spokeRegistry.pricePoolPerShareComputedAt(poolId, scId);
+        uint64 assetAt = spokeRegistry.pricePoolPerAssetComputedAt(poolId, scId, _getAssetId());
+        uint64 floor = shareAt > assetAt ? shareAt : assetAt;
+        return uint64(floor + uint256(computedAt) % (block.timestamp - floor + 1));
+    }
+
     function spoke_updatePricePoolPerShare(uint128 price, uint64 computedAt)
-        public
+        internal
         updateGhostsWithType(OpType.ADMIN)
         asAdmin
     {

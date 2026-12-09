@@ -1,0 +1,6 @@
+{
+  "sepolia": { "0x0ea29238f7cd77f39dffd413367771dedeefbbd2": { "endBlock": 12099232 }, "0x3af8225b934091b08689b4144b07f92b04c6bf86": { "endBlock": 12147112 } },
+  "base-sepolia": { "0x0ea29238f7cd77f39dffd413367771dedeefbbd2": { "endBlock": 56629151 }, "0x3af8225b934091b08689b4144b07f92b04c6bf86": { "endBlock": 59535581 } },
+  "arbitrum-sepolia": { "0x0ea29238f7cd77f39dffd413367771dedeefbbd2": { "endBlock": 327629746 }, "0x3af8225b934091b08689b4144b07f92b04c6bf86": { "endBlock": 329766713 } },
+  "hyper-evm-testnet": { "0x0ea29238f7cd77f39dffd413367771dedeefbbd2": { "endBlock": 69182322 }, "0x3af8225b934091b08689b4144b07f92b04c6bf86": { "endBlock": 69772385 } }
+}

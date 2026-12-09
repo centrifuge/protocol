@@ -233,6 +233,7 @@ abstract contract Setup is
         asyncRequestManager.file("spokeRegistry", address(spokeRegistry));
         syncManager.file("spoke", address(spoke));
         syncManager.file("spokeRegistry", address(spokeRegistry));
+        syncManager.file("envoy", address(this));
         spoke.file("sender", address(messageDispatcher));
         snapshotQueue.rely(address(spoke));
         escrowFactory.file("spoke", address(spoke));
@@ -529,66 +530,16 @@ abstract contract Setup is
         }
     }
 
-    /// @notice Check and record authorization level changes
-    function _checkAndRecordAuthChange(address user) internal {
-        AuthLevel oldLevel = ghost_authorizationLevel[user];
-        AuthLevel newLevel = AuthLevel.NONE;
-
-        // Check all pools for manager permissions - simplified for testing
-        // In a full implementation, this would check all tracked pools
-        if (spoke.wards(user) == 1) {
-            newLevel = AuthLevel.WARD;
-        } else {
-            // Check if user is manager for any tracked pool
-            PoolId[] memory pools = _getPools();
-            for (uint256 i = 0; i < pools.length; i++) {
-                if (spokeRegistry.manager(pools[i], user)) {
-                    newLevel = AuthLevel.MANAGER;
-                    break;
-                }
-            }
-        }
-
-        if (oldLevel != newLevel) {
-            ghost_authorizationChanges[user]++;
-            ghost_authorizationLevel[user] = newLevel;
-        }
+    function _managerKey(PoolId poolId, address manager) internal pure returns (bytes32) {
+        return keccak256(abi.encode(poolId, manager));
     }
 
-    // Endorsement helper functions
-
-    /// @dev Check if an address is an endorsed contract
-    function _isEndorsedContract(address addr) internal view returns (bool) {
-        // Check if address is endorsed by root
-        return root.endorsed(addr);
-    }
-
-    /// @dev Track transfer attempts for endorsement validation
-    function _trackEndorsedTransfer(
-        address from,
-        address,
-        /* to */
-        PoolId poolId,
-        ShareClassId scId
-    )
-        internal
-    {
-        bytes32 key = keccak256(abi.encode(poolId, scId));
-
-        // Track transfer details
-        ghost_lastTransferFrom[key] = from;
-
-        // Check if from is endorsed
-        if (_isEndorsedContract(from)) {
-            ghost_endorsedTransferAttempts[key]++;
-            ghost_isEndorsedContract[from] = true;
-        }
-
-        // Track system contracts as implicitly endorsed
-        if (from == address(spoke) || from == address(spoke) || from == address(hub)) {
-            ghost_isEndorsedContract[from] = true;
-            ghost_endorsedTransferAttempts[key]++;
-        }
+    /// @dev The contracts `root` endorses in this harness; hooks refuse to freeze them or set their membership
+    function _getEndorsedContracts() internal view returns (address[] memory endorsed) {
+        endorsed = new address[](3);
+        endorsed[0] = address(spoke);
+        endorsed[1] = address(asyncRequestManager);
+        endorsed[2] = address(syncManager);
     }
 
     /// @notice Hook override to maintain invariant: _getShareToken() == spokeRegistry.shareToken(_getPool(), _getShareClassId())

@@ -17,6 +17,17 @@ abstract contract HookTargets is BaseTargetFunctions, Properties {
         // (mint = from zero, burn = to zero). Both zero is impossible.
         if (from == address(0) && to == address(0)) return;
 
+        // A destination at or below `type(uint16).max` is the bridge pseudo-address `address(uint160(centrifugeId))`,
+        // which `ShareTokenRegistrar.canBridge` checks against. Classifiers that look only at `from` match it too, by
+        // design: the hook's checks run in order and no share is ever sent there.
+        if (to != address(0) && uint160(to) <= type(uint16).max) {
+            t(
+                fullRestrictions.isCrosschainTransfer(from, to),
+                "HOOK-1: bridge pseudo-address not a crosschain transfer"
+            );
+            return;
+        }
+
         uint256 trueCount = 0;
 
         if (fullRestrictions.isDepositRequestOrIssuance(from, to)) trueCount++;

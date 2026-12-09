@@ -17,6 +17,7 @@ import {IEscrow} from "../../../../src/core/spoke/interfaces/IEscrow.sol";
 import {VaultDetails} from "../../../../src/core/spoke/interfaces/ISpokeRegistry.sol";
 
 import {IBaseVault} from "../../../../src/vaults/interfaces/IBaseVault.sol";
+import {IAsyncVault} from "../../../../src/vaults/interfaces/IAsyncVault.sol";
 
 import {console2} from "forge-std/console2.sol";
 
@@ -24,6 +25,7 @@ import {Setup} from "../Setup.sol";
 import {vm} from "@chimera/Hevm.sol";
 import {Asserts} from "@chimera/Asserts.sol";
 import {Helpers} from "../utils/Helpers.sol";
+import {IShareToken} from "../../../../src/token/interfaces/IShareToken.sol";
 
 /// @notice Vault properties for Centrifuge vaults supporting both async and sync vault types
 /// @dev Extends ERC-7540 standard properties with Centrifuge-specific validations
@@ -265,7 +267,14 @@ abstract contract VaultProperties is Setup, Asserts, ERC7540Properties {
                 uint256 maxMintVaultAfter = _getVault().maxMint(_getActor());
 
                 eq(maxMintVaultAfter, 0, "maxMint in vault should be 0 after maxMint");
-                lte(assets, maxDepositBefore, "assets consumed surpass maxDeposit");
+
+                // `maxDeposit` converts `state.maxMint` Down while `mint` converts the same shares at the same
+                // `depositPrice` Up, so an async claim whose conversion is inexact charges exactly one unit more
+                // than `maxDeposit` advertised — `ceil - floor <= 1` bounds it there. The sync path stays strict:
+                // its round trip is a floor then a ceil of one ratio, so it cannot exceed the budget at all.
+                lte(
+                    assets, isAsyncVault ? maxDepositBefore + 1 : maxDepositBefore, "assets consumed surpass maxDeposit"
+                );
 
                 uint256 maxMintManagerAfter;
                 if (Helpers.isAsyncVault(address(_getVault()))) {
@@ -347,6 +356,7 @@ abstract contract VaultProperties is Setup, Asserts, ERC7540Properties {
         statelessTest
     {
         uint256 maxRedeemBefore = _getVault().maxRedeem(_getActor());
+        uint256 maxWithdrawBefore = _getVault().maxWithdraw(_getActor());
         require(maxRedeemBefore > 0, "must be able to redeem");
 
         redeemAmount = between(redeemAmount, 1, maxRedeemBefore);
@@ -365,9 +375,7 @@ abstract contract VaultProperties is Setup, Asserts, ERC7540Properties {
             batchRequestManager.redeemRequest(poolId, scId, assetId, _getActor().toBytes32());
 
         vm.prank(_getActor());
-        try _getVault().redeem(redeemAmount, _getActor(), _getActor()) returns (
-            uint256 /* assets */
-        ) {
+        try _getVault().redeem(redeemAmount, _getActor(), _getActor()) returns (uint256 assets) {
             uint256 maxRedeemAfter = _getVault().maxRedeem(_getActor());
             uint256 difference = maxRedeemBefore - redeemAmount;
 
@@ -380,7 +388,12 @@ abstract contract VaultProperties is Setup, Asserts, ERC7540Properties {
 
                 eq(maxRedeemAfter, 0, "maxRedeemAfter should be 0 if redeemAmount == maxRedeemBefore");
                 eq(pendingRedeem, pendingRedeemBefore, "pendingRedeem should not increase");
-                lte(redeemAmount, maxRedeemBefore, "shares redeemed surpass maxRedeem");
+
+                // The cross-unit bound, mirroring `vault_maxMint` and `vault_maxWithdraw`. Exact here with no
+                // tolerance: `maxRedeem` floors `state.maxWithdraw` into shares and `redeem` floors the same ratio
+                // back into assets, so `floor(floor(W/c) * c) <= W`. Unlike the deposit side there is no Down/Up
+                // split, because `redeem` returns the floored leg and only charges the ceiled one against the state.
+                lte(assets, maxWithdrawBefore, "assets received surpass maxWithdraw");
             }
         } catch {
             // precondition: redeeming more than 1 wei
@@ -916,5 +929,51 @@ abstract contract VaultProperties is Setup, Asserts, ERC7540Properties {
         }
 
         return true;
+    }
+
+    /// @dev Property: the ERC-7540 request views report the manager's stored request state, and each claimable-cancel
+    ///      view reports the stored amount exactly when the controller clears the transfer its claim would make, 0
+    ///      otherwise. The deposit side is async-only; every vault redeems asynchronously.
+    function vault_requestViews_match_manager() public statelessTest {
+        IBaseVault vault = _getVault();
+        require(address(vault) != address(0));
+        address user = _getActor();
+        IAsyncVault views = IAsyncVault(address(vault));
+        IShareToken share = IShareToken(vault.share());
+        (
+            ,,,,
+            uint128 pendingDeposit,
+            uint128 pendingRedeem,
+            uint128 cancelDeposit,
+            uint128 cancelRedeem,
+            bool pendingCancelDeposit,
+            bool pendingCancelRedeem
+        ) = asyncRequestManager.investments(vault, user);
+
+        eq(views.pendingRedeemRequest(REQUEST_ID, user), pendingRedeem, "pendingRedeemRequest != stored");
+        eq(views.claimableRedeemRequest(REQUEST_ID, user), vault.maxRedeem(user), "claimableRedeemRequest != maxRedeem");
+        t(views.pendingCancelRedeemRequest(REQUEST_ID, user) == pendingCancelRedeem, "pendingCancelRedeem != stored");
+        bool redeemCleared = share.checkTransferRestriction(_getPoolEscrowForVault(vault), user, cancelRedeem);
+        eq(
+            views.claimableCancelRedeemRequest(REQUEST_ID, user),
+            redeemCleared ? cancelRedeem : 0,
+            "claimableCancelRedeemRequest != stored amount gated by the restriction"
+        );
+
+        if (!Helpers.isAsyncVault(address(vault))) return;
+
+        eq(views.pendingDepositRequest(REQUEST_ID, user), pendingDeposit, "pendingDepositRequest != stored");
+        eq(
+            views.claimableDepositRequest(REQUEST_ID, user),
+            vault.maxDeposit(user),
+            "claimableDepositRequest != maxDeposit"
+        );
+        t(views.pendingCancelDepositRequest(REQUEST_ID, user) == pendingCancelDeposit, "pendingCancelDeposit != stored");
+        bool depositCleared = share.checkTransferRestriction(user, address(0), vault.convertToShares(cancelDeposit));
+        eq(
+            views.claimableCancelDepositRequest(REQUEST_ID, user),
+            depositCleared ? cancelDeposit : 0,
+            "claimableCancelDepositRequest != stored amount gated by the restriction"
+        );
     }
 }

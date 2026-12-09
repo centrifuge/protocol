@@ -492,13 +492,8 @@ abstract contract TargetFunctions is
         vault_claimCancelRedeemRequest(toEntropy);
     }
 
-    /// @dev property_assetShareProportionalityWithdrawals needs a manager withdrawal AND a revoke on the same
-    ///      (pool, share class, asset), in that order: balanceSheet_revoke only accumulates revoked shares once
-    ///      balanceSheet_withdraw has flagged the asset as tracked. The fuzzer never produced that conjunction,
-    ///      leaving all three of the property's bounds unevaluated.
-    /// @dev The share leg is the share-equivalent of the asset leg, so both the deposit- and withdrawal-side
-    ///      proportionality properties hold by construction. Taking `shares` as an independent fuzzer input instead
-    ///      made them fail on the shortcut's own arithmetic rather than on protocol behaviour.
+    /// @dev Drives the manager deposit → issue → withdraw → revoke chain, which no fuzzer sequence produced on its
+    ///      own. The share leg is the share-equivalent of the asset leg so the four legs net out.
     /// @dev Allowances go through the existing `asset_approve`/`token_approve` handlers rather than a local
     ///      `vm.prank`, so the shortcut carries no cheatcode dependency onto the fuzzer entry path.
     function shortcut_manager_withdraw_and_revoke(uint128 assetAmount) public {
@@ -563,7 +558,7 @@ abstract contract TargetFunctions is
         /* quote */
         uint128 price
     )
-        public
+        internal
     {
         IBaseVault vault = _getVault();
         if (address(vault) == address(0)) return;
@@ -586,7 +581,9 @@ abstract contract TargetFunctions is
     // === PRICE CONTROL HANDLERS === //
 
     /// @dev Force price to zero for testing zero-price scenarios
-    function hub_setSharePrice(uint128 price) public asAdmin {
+    /// @dev `internal` (reproducer-only), mirroring `spoke_updatePricePoolPerShare`: a price far below the band
+    ///      overflows `uint128` inside the claim conversions. Reach it through the banded wrappers below.
+    function hub_setSharePrice(uint128 price) internal asAdmin {
         IBaseVault vault = _getVault();
         PoolId poolId = vault.poolId();
         ShareClassId scId = vault.scId();
@@ -599,9 +596,9 @@ abstract contract TargetFunctions is
         hub_setSharePrice(0);
     }
 
-    /// @dev Set non-zero price with modulo clamping
+    /// @dev Band floor is non-zero, so this stays the non-zero counterpart of `hub_setPriceZero`.
     function hub_setPriceNonZero_clamped(uint128 price) public {
-        price = uint128((uint256(price) % type(uint128).max) + 1);
+        price = _clampToPriceBand(price);
         hub_setSharePrice(price);
     }
 

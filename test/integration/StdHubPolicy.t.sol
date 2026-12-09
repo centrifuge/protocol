@@ -16,14 +16,13 @@ import {IManagerCallFromHub} from "../../src/core/utils/interfaces/IManagerCall.
 
 import {INAVManager} from "../../src/hooks/accounting/interfaces/INAVManager.sol";
 
-import {SupervisorFactory} from "../../src/managers/hub/Supervisor.sol";
 import {ISupervisor, TrustedCall} from "../../src/managers/hub/interfaces/ISupervisor.sol";
 
 import {ManagerAction} from "../../src/vaults/interfaces/IBatchRequestManager.sol";
 
 import {MAX_MESSAGE_COST as GAS} from "../utils/GasConstants.sol";
+import {StdHubPolicy} from "../../src/policies/hub/StdHubPolicy.sol";
 import {IStdHubPolicy} from "../../src/policies/hub/interfaces/IStdHubPolicy.sol";
-import {StdHubPolicy, StdHubPolicyFactory} from "../../src/policies/hub/StdHubPolicy.sol";
 
 /// @notice End-to-end test of the policy circuit breaker on a full single-chain deployment:
 ///         a pool with a real StdHubPolicy installed and a Supervisor wired as a hub manager,
@@ -48,7 +47,6 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
     address immutable sentinel = makeAddr("sentinel");
     address immutable newManager = makeAddr("newManager");
 
-    StdHubPolicyFactory policyFactory;
     StdHubPolicy policy;
     ISupervisor supervisor;
 
@@ -57,30 +55,8 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
         _createPool();
 
         // Deploy the pool's Supervisor (sentinel registry) and StdHubPolicy.
-        supervisor = new SupervisorFactory(IHub(address(hub))).newSupervisor(POOL_A, mockUpdater);
-        policyFactory = new StdHubPolicyFactory(IHub(address(hub)), multiAdapter, shareClassManager);
-        policy = StdHubPolicy(
-            address(
-                policyFactory.newHubPolicy(
-                    IStdHubPolicy.Config({
-                        delay: POLICY_DELAY,
-                        expiry: POLICY_EXPIRY,
-                        escalation: POLICY_ESCALATION,
-                        maxAbsolutePriceDelta: 0,
-                        thresholdPerSecond: 0,
-                        maxBrmPriceDeviation: type(uint128).max,
-                        onchainAccounting: false,
-                        isRestrictionUpdateInstant: false,
-                        navManager: address(0),
-                        simplePriceManager: address(0),
-                        requestManager: address(batchRequestManager),
-                        bridgingHook: address(0),
-                        oracleValuation: address(0),
-                        allowlist: new IStdHubPolicy.Entry[](0)
-                    })
-                )
-            )
-        );
+        supervisor = supervisorFactory.newSupervisor(POOL_A, mockUpdater);
+        policy = _newPolicy(_config());
 
         // Register the operator and the Supervisor as hub managers BEFORE installing the policy
         // (no policy yet, so these grants are unguarded). The operator authorizes out-of-policy
@@ -96,6 +72,30 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
         hub.setPolicy(POOL_A, policy);
 
         vm.deal(operator, 1 ether);
+    }
+
+    /// @dev The installed policy's config, which each test varies in the fields it is about
+    function _config() internal view returns (IStdHubPolicy.Config memory) {
+        return IStdHubPolicy.Config({
+            delay: POLICY_DELAY,
+            expiry: POLICY_EXPIRY,
+            escalation: POLICY_ESCALATION,
+            maxAbsolutePriceDelta: 0,
+            thresholdPerSecond: 0,
+            maxBrmPriceDeviation: type(uint128).max,
+            onchainAccounting: false,
+            isRestrictionUpdateInstant: false,
+            navManager: address(0),
+            simplePriceManager: address(0),
+            requestManager: address(batchRequestManager),
+            bridgingHook: address(0),
+            oracleValuation: address(0),
+            allowlist: new IStdHubPolicy.Entry[](0)
+        });
+    }
+
+    function _newPolicy(IStdHubPolicy.Config memory config) internal returns (StdHubPolicy) {
+        return StdHubPolicy(address(stdHubPolicyFactory.newHubPolicy(config)));
     }
 
     function _grantManagerCall() internal view returns (bytes memory) {
@@ -153,28 +153,9 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
     // ─── cancelAuthorization confinement ───────────────────────────────────────
 
     function _policyWith(IStdHubPolicy.Entry[] memory allowlist) internal returns (StdHubPolicy) {
-        return StdHubPolicy(
-            address(
-                policyFactory.newHubPolicy(
-                    IStdHubPolicy.Config({
-                        delay: POLICY_DELAY,
-                        expiry: POLICY_EXPIRY,
-                        escalation: POLICY_ESCALATION,
-                        maxAbsolutePriceDelta: 0,
-                        thresholdPerSecond: 0,
-                        maxBrmPriceDeviation: type(uint128).max,
-                        onchainAccounting: false,
-                        isRestrictionUpdateInstant: false,
-                        navManager: address(0),
-                        simplePriceManager: address(0),
-                        requestManager: address(batchRequestManager),
-                        bridgingHook: address(0),
-                        oracleValuation: address(0),
-                        allowlist: allowlist
-                    })
-                )
-            )
-        );
+        IStdHubPolicy.Config memory config = _config();
+        config.allowlist = allowlist;
+        return _newPolicy(config);
     }
 
     function _confine(address caller, bytes4 selector) internal view returns (IStdHubPolicy.Entry[] memory allowlist) {
@@ -235,6 +216,44 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
         assertEq(
             hubRegistry.authorizedAfter(hubRegistry.authId(POOL_A, _grantManagerCall())), 0, "authorization cleared"
         );
+    }
+
+    /// @notice The sentinel veto casts the target word while the policy skips the cast for a remote call, so a
+    ///         left-padded remote target queues unvetoable. It stays harmless only while `Hub.managerCall` casts too.
+    function testDirtyRemoteTargetIsNeitherVetoableNorExecutable() public {
+        vm.startPrank(mockUpdater);
+        IManagerCallFromHub(address(supervisor)).fromHub(POOL_A, abi.encode(TrustedCall.AddSentinel, sentinel));
+        IManagerCallFromHub(address(supervisor))
+            .fromHub(POOL_A, abi.encode(TrustedCall.AddSentinel, makeAddr("sentinel2")));
+        vm.stopPrank();
+
+        uint16 localId = messageDispatcher.localCentrifugeId();
+        uint16 remoteId = localId + 1;
+        bytes32 target = address(supervisor).toBytes32LeftPadded();
+        bytes memory payload = abi.encode(TrustedCall.AddSentinel, newManager);
+
+        vm.prank(operator);
+        vm.expectRevert(CastLib.PrefixNotZero.selector);
+        hub.initiateAuthorization(
+            POOL_A, abi.encodeCall(IHub.managerCall, (POOL_A, localId, target, payload, 0, 0, address(0)))
+        );
+
+        bytes memory call = abi.encodeCall(IHub.managerCall, (POOL_A, remoteId, target, payload, 0, 0, address(0)));
+        vm.prank(operator);
+        hub.initiateAuthorization(POOL_A, call);
+
+        vm.prank(sentinel);
+        vm.expectRevert(CastLib.PrefixNotZero.selector);
+        supervisor.cancelAuthorization(call);
+
+        skip(POLICY_DELAY);
+        vm.prank(FM);
+        vm.expectRevert(CastLib.PrefixNotZero.selector);
+        hub.managerCall(POOL_A, remoteId, target, payload, 0, 0, address(0));
+
+        vm.prank(operator);
+        hub.cancelAuthorization(POOL_A, call);
+        assertEq(hubRegistry.authorizedAfter(hubRegistry.authId(POOL_A, call)), 0, "manager clears it");
     }
 
     // ─── unauthorizeSpokeCall confinement ──────────────────────────────────────
@@ -304,29 +323,10 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
     }
 
     function testReplacingPolicyUsesEscalation() public {
-        StdHubPolicy next = StdHubPolicy(
-            address(
-                new StdHubPolicyFactory(IHub(address(hub)), multiAdapter, shareClassManager)
-                    .newHubPolicy(
-                        IStdHubPolicy.Config({
-                            delay: POLICY_DELAY,
-                            expiry: POLICY_EXPIRY,
-                            escalation: POLICY_ESCALATION,
-                            maxAbsolutePriceDelta: 0,
-                            thresholdPerSecond: 0,
-                            maxBrmPriceDeviation: type(uint128).max,
-                            onchainAccounting: false,
-                            isRestrictionUpdateInstant: false,
-                            navManager: address(0),
-                            simplePriceManager: address(0),
-                            requestManager: address(batchRequestManager),
-                            bridgingHook: address(0),
-                            oracleValuation: address(0),
-                            allowlist: new IStdHubPolicy.Entry[](0)
-                        })
-                    )
-            )
-        );
+        // Any policy other than the installed one
+        IStdHubPolicy.Config memory config = _config();
+        config.expiry = POLICY_EXPIRY + 1;
+        StdHubPolicy next = _newPolicy(config);
         bytes memory call = abi.encodeCall(IHub.setPolicy, (POOL_A, next));
 
         // A manager replacing the policy is out of policy and waits the longer escalation delay.
@@ -353,29 +353,10 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
         vm.prank(operator);
         hub.initiateAuthorization(POOL_A, _grantManagerCall());
 
-        StdHubPolicy next = StdHubPolicy(
-            address(
-                new StdHubPolicyFactory(IHub(address(hub)), multiAdapter, shareClassManager)
-                    .newHubPolicy(
-                        IStdHubPolicy.Config({
-                            delay: POLICY_DELAY,
-                            expiry: POLICY_EXPIRY,
-                            escalation: POLICY_ESCALATION,
-                            maxAbsolutePriceDelta: 0,
-                            thresholdPerSecond: 0,
-                            maxBrmPriceDeviation: type(uint128).max,
-                            onchainAccounting: false,
-                            isRestrictionUpdateInstant: false,
-                            navManager: address(0),
-                            simplePriceManager: address(0),
-                            requestManager: address(batchRequestManager),
-                            bridgingHook: address(0),
-                            oracleValuation: address(0),
-                            allowlist: new IStdHubPolicy.Entry[](0)
-                        })
-                    )
-            )
-        );
+        // Any policy other than the installed one
+        IStdHubPolicy.Config memory config = _config();
+        config.expiry = POLICY_EXPIRY + 1;
+        StdHubPolicy next = _newPolicy(config);
 
         // Swap the policy via the ward break-glass path (skips needing a second authorization cycle).
         vm.prank(address(root));
@@ -401,8 +382,7 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
         // A second Supervisor bound to the REAL Envoy so a live `hub.managerCall` can reach
         // its `fromHub` (the test's `supervisor` above is bound to a mock updater). AddSentinel needs no
         // pool state, making it a clean managerCall target.
-        ISupervisor target =
-            ISupervisor(address(new SupervisorFactory(IHub(address(hub))).newSupervisor(POOL_A, address(envoy))));
+        ISupervisor target = ISupervisor(address(supervisorFactory.newSupervisor(POOL_A, address(envoy))));
 
         uint16 localId = messageDispatcher.localCentrifugeId();
         bytes32 targetId = address(target).toBytes32();
@@ -470,28 +450,9 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
         assertEq(mainPrice.raw(), 1e18, "main share price committed");
 
         // Install a policy with a 1% price-deviation bound (Anemoy-style).
-        StdHubPolicy guarded = StdHubPolicy(
-            address(
-                policyFactory.newHubPolicy(
-                    IStdHubPolicy.Config({
-                        delay: POLICY_DELAY,
-                        expiry: POLICY_EXPIRY,
-                        escalation: POLICY_ESCALATION,
-                        maxAbsolutePriceDelta: 0,
-                        thresholdPerSecond: 0,
-                        maxBrmPriceDeviation: 1e16,
-                        onchainAccounting: false,
-                        isRestrictionUpdateInstant: false,
-                        navManager: address(0),
-                        simplePriceManager: address(0),
-                        requestManager: address(batchRequestManager),
-                        bridgingHook: address(0),
-                        oracleValuation: address(0),
-                        allowlist: new IStdHubPolicy.Entry[](0)
-                    })
-                )
-            )
-        );
+        IStdHubPolicy.Config memory config = _config();
+        config.maxBrmPriceDeviation = 1e16;
+        StdHubPolicy guarded = _newPolicy(config);
         vm.prank(address(root));
         hub.setPolicy(POOL_A, guarded);
 
@@ -532,28 +493,10 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
     // ─── share-price guard ─────────────────────────────────────────────────────
 
     function _priceGuardedPolicy() internal returns (StdHubPolicy) {
-        return StdHubPolicy(
-            address(
-                policyFactory.newHubPolicy(
-                    IStdHubPolicy.Config({
-                        delay: POLICY_DELAY,
-                        expiry: POLICY_EXPIRY,
-                        escalation: POLICY_ESCALATION,
-                        maxAbsolutePriceDelta: POLICY_PRICE_CAP,
-                        thresholdPerSecond: POLICY_PRICE_RATE,
-                        maxBrmPriceDeviation: type(uint128).max,
-                        onchainAccounting: false,
-                        isRestrictionUpdateInstant: false,
-                        navManager: address(0),
-                        simplePriceManager: address(0),
-                        requestManager: address(batchRequestManager),
-                        bridgingHook: address(0),
-                        oracleValuation: address(0),
-                        allowlist: new IStdHubPolicy.Entry[](0)
-                    })
-                )
-            )
-        );
+        IStdHubPolicy.Config memory config = _config();
+        config.maxAbsolutePriceDelta = POLICY_PRICE_CAP;
+        config.thresholdPerSecond = POLICY_PRICE_RATE;
+        return _newPolicy(config);
     }
 
     /// @notice A share class's price slot starts fully uninitialized, so a first computed price of 0 is a
@@ -831,7 +774,7 @@ contract StdHubPolicyIntegrationTest is CentrifugeIntegrationTestWithUtils {
 
         // The Supervisor is reached via the same immutable msg.sender check: it does not inherit Auth, so it
         // has no ward surface to grant. A real-dispatcher-bound Supervisor carries that immutable ref.
-        ISupervisor bound = new SupervisorFactory(IHub(address(hub))).newSupervisor(POOL_A, address(envoy));
+        ISupervisor bound = supervisorFactory.newSupervisor(POOL_A, address(envoy));
         assertEq(bound.envoy(), address(envoy), "immutable binding");
     }
 }

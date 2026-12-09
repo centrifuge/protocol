@@ -18,9 +18,11 @@ import {JournalEntry} from "../../../../src/core/hub/interfaces/IAccounting.sol"
 import {BatchRequestManagerCallLib} from "../../../vaults/utils/BatchRequestManagerCallLib.sol";
 
 import {IBaseVault} from "../../../../src/vaults/interfaces/IBaseVault.sol";
+import {ISyncManager} from "../../../../src/vaults/interfaces/IVaultManagers.sol";
 
 import {OpType} from "../BeforeAfter.sol";
 import {Helpers} from "../utils/Helpers.sol";
+import {MockERC20} from "@recon/MockERC20.sol";
 import {Properties} from "../properties/Properties.sol";
 import {MAX_MESSAGE_COST} from "../../../utils/GasConstants.sol";
 import {BaseTargetFunctions} from "@chimera/BaseTargetFunctions.sol";
@@ -96,6 +98,33 @@ abstract contract AdminTargets is BaseTargetFunctions, Properties {
     //     syncManager.setValuation(poolId, scId, valuation);
     // }
 
+    /// @dev The hub's `MaxReserve` trusted call, the only way `maxReserve` moves after a sync vault is deployed with
+    ///      `uint128.max`. Bounded by twice what the reserve could hold after the actor's next deposit, so caps below,
+    ///      at and above the current reserve are all reachable.
+    function syncManager_trustedCall_maxReserve_clamped(uint128 maxReserve) public {
+        IBaseVault vault = _getVault();
+        uint256 reachable = spoke.availableBalanceOf(vault.poolId(), vault.scId(), vault.asset(), 0)
+            + MockERC20(vault.asset()).balanceOf(_getActor());
+        syncManager_trustedCall_maxReserve(uint128(uint256(maxReserve) % (2 * reachable + 1)));
+    }
+
+    function syncManager_trustedCall_maxReserve(uint128 maxReserve)
+        internal
+        updateGhostsWithType(OpType.ADMIN)
+        asAdmin
+    {
+        IBaseVault vault = _getVault();
+        syncManager.fromHub(
+            vault.poolId(),
+            abi.encode(
+                vault.scId().raw(),
+                uint8(ISyncManager.TrustedCall.MaxReserve),
+                spokeRegistry.vaultDetails(address(vault)).assetId.raw(),
+                maxReserve
+            )
+        );
+    }
+
     // === Hub === ///
     function hub_addShareClass(uint256 salt) public updateGhosts {
         PoolId poolId = _getPool();
@@ -157,6 +186,19 @@ abstract contract AdminTargets is BaseTargetFunctions, Properties {
         uint128 pendingRedeemAfter = batchRequestManager.pendingRedeem(poolId, scId, payoutAssetId);
         uint128 approvedAssetAmount = pendingRedeemBefore - pendingRedeemAfter;
         approvedRedemptions[scId][payoutAssetId] += approvedAssetAmount;
+    }
+
+    function hub_approveDeposits_clamped(uint32 nowDepositEpochId, uint128 maxApproval) public {
+        IBaseVault vault = _getVault();
+        PoolId poolId = vault.poolId();
+        ShareClassId scId = vault.scId();
+        AssetId assetId = _getAssetId();
+
+        nowDepositEpochId = batchRequestManager.nowDepositEpoch(poolId, scId, assetId);
+        uint128 pending = batchRequestManager.pendingDeposit(poolId, scId, assetId);
+        maxApproval = uint128(between(maxApproval, 0, pending));
+
+        hub_approveDeposits(nowDepositEpochId, maxApproval);
     }
 
     function hub_approveRedeems_clamped(uint32 nowRedeemEpochId, uint128 maxApproval) public {
@@ -285,9 +327,12 @@ abstract contract AdminTargets is BaseTargetFunctions, Properties {
         uint256 escrowSharesAfter = IShareToken(shareToken).balanceOf(_getPoolEscrowAddress());
 
         uint256 escrowShareDelta = escrowSharesAfter - escrowSharesBefore;
-        executedInvestments[shareToken] += escrowShareDelta;
         sumOfFulfilledDeposits[shareToken] += escrowShareDelta;
         issuedHubShares[poolId][scId][assetId] += issuedShareAmount;
+
+        // The mint that lands in the escrow must be the issuance the hub computed for the epoch. Measured against
+        // computed, so it catches the message round-trip delivering something other than the epoch accounting.
+        eq(escrowShareDelta, issuedShareAmount, "hub_issueShares: escrow mint differs from the epoch issuance");
 
         // Update ghost variables for share queue tracking
         bytes32 shareKey = keccak256(abi.encode(poolId, scId));
@@ -372,9 +417,6 @@ abstract contract AdminTargets is BaseTargetFunctions, Properties {
         ShareClassId scId = vault.scId();
         AssetId payoutAssetId = _getAssetId();
 
-        address shareToken = address(spokeRegistry.shareToken(poolId, scId));
-        uint256 sharesBefore = IShareToken(shareToken).balanceOf(_getPoolEscrowAddress());
-
         batchRequestManager.fromHub{value: MAX_MESSAGE_COST}(
             poolId,
             BatchRequestManagerCallLib.revokeShares(
@@ -384,13 +426,6 @@ abstract contract AdminTargets is BaseTargetFunctions, Properties {
 
         // Get and process epoch data in separate function to avoid stack depth
         uint128 revokedShareAmount = _calculateRevokedShares(poolId, scId, payoutAssetId, nowRevokeEpochId);
-
-        uint256 sharesAfter = IShareToken(shareToken).balanceOf(_getPoolEscrowAddress());
-        uint256 burnedShares = sharesBefore - sharesAfter;
-
-        // NOTE: shares are burned on revoke
-        executedRedemptions[shareToken] += burnedShares;
-        revokedHubShares[poolId][scId][payoutAssetId] += revokedShareAmount;
 
         // Update ghost variables for share queue tracking
         bytes32 shareKey = keccak256(abi.encode(poolId, scId));
@@ -491,7 +526,7 @@ abstract contract AdminTargets is BaseTargetFunctions, Properties {
         /* scIdAsUint */
         uint128 navPoolPerShare
     )
-        public
+        internal
         updateGhosts
     {
         IBaseVault vault = _getVault();
@@ -587,6 +622,23 @@ abstract contract AdminTargets is BaseTargetFunctions, Properties {
 
     function restrictedTransfers_unfreeze() public asAdmin {
         fullRestrictions.unfreeze(_getShareToken(), _getActor());
+    }
+
+    /// @dev Internal: freezing an arbitrary address could freeze a share holder the harness never unfreezes
+    function restrictedTransfers_freezeUser(address user) internal asAdmin {
+        fullRestrictions.freeze(_getShareToken(), user);
+    }
+
+    function restrictedTransfers_freezeEndorsed_clamped(uint8 entropy) public {
+        address[] memory endorsed = _getEndorsedContracts();
+        restrictedTransfers_freezeUser(endorsed[entropy % endorsed.length]);
+    }
+
+    function restrictedTransfers_updateMemberEndorsed_clamped(uint8 entropy, uint64 validUntil) public {
+        address[] memory endorsed = _getEndorsedContracts();
+        restrictedTransfers_updateMember(
+            endorsed[entropy % endorsed.length], uint64(between(validUntil, block.timestamp, type(uint64).max))
+        );
     }
 
     /// === Hub === ///
