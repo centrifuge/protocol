@@ -151,6 +151,7 @@ abstract contract OrderIndependenceTargets is GapTargets, ProRataTargets, ExitTa
     function orderRun(uint8 kind, uint8 variant, uint256[4] memory seeds, bool isDeposit) public {
         require(msg.sender == address(this), NotSelf());
         siblingBudget = 0;
+        rehearsing = true;
         uint256 failuresBefore = _failureCount();
         Order memory s;
         s.isDeposit = isDeposit;

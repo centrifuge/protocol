@@ -49,6 +49,7 @@ abstract contract GasBoundTargets is GapTargets, ExitTargets {
 
     function gas_worstCaseClaim(uint256 amountSeed, uint256 fillSeed, uint8 extra) public {
         siblingBudget = 0;
+        rehearsing = true;
         uint256 failuresBefore = _failureCount();
         uint256 timeBefore = block.timestamp;
         _worstCase(amountSeed, fillSeed, extra);

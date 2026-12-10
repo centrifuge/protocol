@@ -610,6 +610,38 @@ abstract contract GapTargets is FlowTargets {
         _ok("router_request");
     }
 
+    /// @dev A controller that enabled the investor router lets anyone push its claim through it, but only to the
+    ///      controller: a stranger naming any other receiver is refused, the stranger's balances do not move, and the
+    ///      router keeps nothing.
+    function router_claimFor(uint256 victimSeed, uint8 receiverKind, bool redeem) public updateGhosts(OpType.USER) {
+        IAsyncVault vault = vaults[0];
+        address victim = _actor(victimSeed);
+        address stranger = _actor(victimSeed + 1);
+        if (frozen[victim]) return;
+        receiverKind %= 3;
+        address receiver = receiverKind == 0 ? victim : receiverKind == 1 ? stranger : OUTSIDER;
+        vm.prank(victim);
+        vault.setOperator(address(investorRouter), true);
+        uint256[4] memory before =
+            [shareA.balanceOf(stranger), usdc.balanceOf(stranger), shareA.balanceOf(victim), usdc.balanceOf(victim)];
+        bytes memory data = abi.encodeCall(
+            redeem ? investorRouter.claimRedeem : investorRouter.claimDeposit, (vault, receiver, victim)
+        );
+        (bool success,) = _callAs(stranger, address(investorRouter), data);
+        eq(shareA.balanceOf(address(investorRouter)), 0, "the investor router kept shares from a claim");
+        eq(usdc.balanceOf(address(investorRouter)), 0, "the investor router kept assets from a claim");
+        if (receiver != victim) {
+            t(!success, "a stranger claimed a controller's position through the router to another receiver");
+            eq(shareA.balanceOf(stranger), before[0], "a stranger's shares moved on a refused claim");
+            eq(usdc.balanceOf(stranger), before[1], "a stranger's assets moved on a refused claim");
+        }
+        if (!success) return _reverted("router_claimFor");
+        eq(shareA.balanceOf(stranger), before[0], "a stranger's shares moved on a claim pushed for another");
+        eq(usdc.balanceOf(stranger), before[1], "a stranger's assets moved on a claim pushed for another");
+        _countClaimed(address(vault), victim, before[2], before[3]);
+        _ok("router_claimFor");
+    }
+
     //----------------------------------------------------------------------------------------------
     // Retirement
     //----------------------------------------------------------------------------------------------
@@ -811,10 +843,11 @@ abstract contract GapTargets is FlowTargets {
     uint256 internal constant HOSTILE_GAS_SLACK = 300_000;
 
     /// @dev A pool A vault is told to draw on a second pool C vault that answers as its mode says: nothing, a revert, a
-    ///      300 kB payload or the largest number. Whatever it says, the views never revert, a revert or a payload
-    ///      reads as no capacity (the exit capacity is what the honest liquidity gives), and an exit the honest
-    ///      liquidity covers goes through: a refusal under a hostile mode is retried with the underlying silent,
-    ///      and only a refusal that goes away with it is a block. The mode is silent again afterwards.
+    ///      300 kB payload, the largest number, or nothing past the route's quote gas. Whatever it says, the views
+    ///      never revert, a revert, a payload or a quote out of gas reads as no capacity (the exit capacity is what the
+    ///      honest liquidity gives), and an exit the honest liquidity covers goes through: a refusal under a hostile
+    ///      mode is retried with the underlying silent, and only a refusal that goes away with it is a block. The mode
+    ///      is silent again afterwards.
     function route_hostileUnderlying(uint256 actorSeed, uint256 amountSeed, uint8 mode)
         public
         updateGhosts(OpType.USER)
@@ -829,17 +862,20 @@ abstract contract GapTargets is FlowTargets {
         uint256 honest = top.maxWithdraw(actor);
         uint256 honestGas = gasBefore - gasleft();
         if (honest == 0) return;
+        uint256 honestCapacity = top.withdrawCapacity(actor);
 
-        mode = 1 + mode % 3;
+        mode = 1 + mode % 4;
         hostileUnderlying.setMode(mode);
         gasBefore = gasleft();
         (bool viewed, bytes memory ret) = address(top).staticcall(abi.encodeCall(top.maxWithdraw, (actor)));
-        // A payload is read one word of, so a 300 kB answer costs the caller what answering does and no more
+        // A payload is read one word of, so a 300 kB answer costs the caller what answering does and no more; a quote
+        // that runs out of gas costs the one capped read
         lte(
             gasBefore - gasleft(),
-            honestGas + HOSTILE_GAS_SLACK,
+            honestGas + HOSTILE_GAS_SLACK + (mode == 4 ? vaultRoute.QUOTE_GAS() : 0),
             "a hostile underlying made the capacity view cost more"
         );
+        _hostileWithdrawCapacity(top, actor, mode, honestCapacity);
         // Accepted: told of the largest liquidity, the view prices the holder's whole balance, which reverts once it
         // is worth more than `uint128` holds, as every conversion of such an amount does
         bool tooLarge =
@@ -860,6 +896,24 @@ abstract contract GapTargets is FlowTargets {
         }
         hostileUnderlying.setMode(0);
         _ok("route_hostileUnderlying");
+    }
+
+    /// @dev The redeem capacity another pool's route reads off this vault: a revert, a payload or a quote out of gas
+    ///      leaves it what the honest liquidity gives. Accepted apart from the holder-balance case above: told of the
+    ///      largest liquidity, the view, which no balance caps, converts it to shares rounded up and back, which can
+    ///      overflow `uint128` (SPECIFICATION, "`withdrawCapacity` never reverts").
+    function _hostileWithdrawCapacity(IAsyncVault top, address actor, uint8 mode, uint256 honestCapacity) internal {
+        (bool viewed, bytes memory ret) = address(top).staticcall(abi.encodeCall(top.withdrawCapacity, (actor)));
+        bool overflow = !viewed && mode == 3 && bytes4(ret) == MathLib.Uint128_Overflow.selector;
+        t(viewed || overflow, "a hostile underlying made withdrawCapacity revert");
+        if (overflow) _ok("route_withdrawCapacityOverflow");
+        if (viewed && mode != 3) {
+            eq(
+                abi.decode(ret, (uint256)),
+                honestCapacity,
+                "a reverting or oversized quote changed the withdraw capacity"
+            );
+        }
     }
 
     /// @dev Whether `actor`'s pool A shares are worth more assets than `uint128` holds at the oracle's prices, or the
@@ -1044,6 +1098,32 @@ abstract contract GapTargets is FlowTargets {
         } catch {
             _reverted("route_pushClaim");
         }
+    }
+
+    /// @dev Leaves USDC at either route, or pool C shares at the vault route, for `property_routesRestEmpty` to follow
+    ///      through later draws.
+    function route_donate(uint256 amountSeed, uint8 kind) public updateGhosts(OpType.USER) {
+        kind %= 3;
+        if (kind < 2) {
+            address route = kind == 0 ? address(vaultRoute) : address(basinRoute);
+            uint256 assets = between(amountSeed, 1, 1_000 * ONE_ASSET);
+            usdc.mint(route, assets);
+            ghost_routeDonatedAssets[route] += assets;
+            return _ok("route_donate");
+        }
+        // Bought from pool C first, as the route exit does
+        uint256 invest = between(amountSeed, 1, _min(1_000 * ONE_ASSET, vaultC.maxDeposit(BSM)));
+        usdc.mint(BSM, invest);
+        vm.prank(BSM);
+        usdc.approve(address(vaultC), invest);
+        uint256 held = shareC.balanceOf(BSM);
+        (bool bought,) = _callAs(BSM, address(vaultC), abi.encodeWithSignature("deposit(uint256,address)", invest, BSM));
+        if (!bought) return _reverted("route_donate");
+        uint256 shares = shareC.balanceOf(BSM) - held;
+        (bool success,) = _callAs(BSM, address(shareC), abi.encodeCall(shareC.transfer, (address(vaultRoute), shares)));
+        if (!success) return _reverted("route_donate");
+        ghost_routeDonatedShares += shares;
+        _ok("route_donate");
     }
 
     /// @dev ERC-7540: what `maxMint` or `maxWithdraw` offers a lapsed controller (unfrozen, no longer a member, on a

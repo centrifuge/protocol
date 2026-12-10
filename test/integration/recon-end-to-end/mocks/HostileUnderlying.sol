@@ -2,9 +2,12 @@
 pragma solidity 0.8.28;
 
 /// @dev A pool's vault the liquidity route is told to draw on, answering every call as its mode says: nothing, a
-///      revert, a 300 kB payload, or the largest number. The route trusts nothing it reads from it, and this is the
-///      test that it does not.
+///      revert, a 300 kB payload, the largest number, or nothing after burning more gas than the route's quote allows.
+///      The route trusts nothing it reads from it, and this is the test that it does not.
 contract HostileUnderlying {
+    /// @dev Past `VaultLiquidityRoute.QUOTE_GAS`, and bounded so an uncapped call still returns
+    uint256 internal constant BURN_GAS = 500_000;
+
     uint8 public mode;
     uint64 public immutable poolId;
     bytes16 public immutable scId;
@@ -38,6 +41,10 @@ contract HostileUnderlying {
                 mstore(0, not(0))
                 return(0, 32)
             }
+        }
+        if (m == 4) {
+            uint256 stop = gasleft() > BURN_GAS ? gasleft() - BURN_GAS : 0;
+            while (gasleft() > stop) {}
         }
         assembly {
             mstore(0, 0)

@@ -1465,8 +1465,9 @@ contract CryticToFoundry is FoundryHarness {
         assertProperties();
     }
 
-    /// @dev A pool C vault the route is told to draw on answers with a revert, a 300 kB payload or the largest number:
-    ///      the views keep answering with the honest capacity and an exit the honest liquidity covers goes through.
+    /// @dev A pool C vault the route is told to draw on answers with a revert, a 300 kB payload, the largest number or
+    ///      nothing past the quote gas: the views keep answering with the honest capacity and an exit the honest
+    ///      liquidity covers goes through.
     function testAHostileUnderlyingCannotBlockTheExit() public {
         vault_requestDeposit(3, 3, 2, 1_000 * ONE_ASSET);
         hub_fulfill(0, 0, true);
@@ -1475,10 +1476,10 @@ contract CryticToFoundry is FoundryHarness {
         balanceSheet_noteDeposit(1, 5_000 * ONE_ASSET, 1);
         bsm_investInUnderlying(2_000 * ONE_ASSET);
         assertGt(spoke.availableBalanceOf(poolA, scA, address(shareC), 0), 0, "pool A holds no pool C shares");
-        for (uint8 m; m < 3; m++) {
+        for (uint8 m; m < 4; m++) {
             route_hostileUnderlying(3, 77 + m, m);
         }
-        assertEq(ok["route_hostileUnderlying"], 3, "unreachable: route_hostileUnderlying");
+        assertEq(ok["route_hostileUnderlying"], 4, "unreachable: route_hostileUnderlying");
         _assertNoFailures();
         assertProperties();
     }
@@ -1572,6 +1573,29 @@ contract CryticToFoundry is FoundryHarness {
         assertProperties();
     }
 
+    /// @dev Under a hook that caps each exit's shares and reports the room, an instant redemption of `maxRedeem` stays
+    ///      within it.
+    function testACappedHookScalesTheInstantExit() public {
+        vault_instantDeposit(0, false, 1_000 * ONE_ASSET, false);
+        vault_instantDeposit(1, true, 1_000 * ONE_ASSET, false);
+        hook_cappedInstantExit(0, false, 1);
+        hook_cappedInstantExit(1, true, 500 ether);
+        assertEq(ok["hook_cappedInstantExit"], 2, "unreachable: hook_cappedInstantExit");
+        _assertNoFailures();
+        assertProperties();
+    }
+
+    /// @dev The basin's provider withdraws undrawn liquidity, after a draw: the line and the receivable stay.
+    function testTheBasinProviderWithdrawsUndrawnLiquidity() public {
+        vault_instantDeposit(1, true, 1_000 * ONE_ASSET, false);
+        oracle_refresh();
+        assertTrue(_drawBasin(0, ONE_ASSET), "no basin draw");
+        basin_withdrawUndrawn(VENUE_FUNDS / 2);
+        assertEq(ok["basin_withdrawUndrawn"], 1, "unreachable: basin_withdrawUndrawn");
+        _assertNoFailures();
+        assertProperties();
+    }
+
     /// @dev The Recon campaign's falsification of `oracle_pauseRoundTrip`: an instant deposit at an extreme share price
     ///      queues shares close to `uint128`, and the paused cycle's fill would issue past it.
     function testReconPauseRoundTripRepro() public {
@@ -1653,5 +1677,171 @@ contract CryticToFoundry is FoundryHarness {
             assertGt(ok["route_hostileBalancePastUint128"], 0, "unreachable: route_hostileBalancePastUint128");
         }
         assertProperties();
+    }
+
+    /// @dev The second exit is paid by the route claiming a fill pushed to it, which burns no pool C shares: the
+    ///      exit's cash identity has to price the route's delivery from the escrow's shortfall, not from pool C's supply.
+    function testReconRouteExitThroughAClaimRepro() public {
+        flow_sharedWindow(0, 1, true);
+        flow_routeExit(0, 0);
+        route_pushClaim(0);
+        flow_routeExit(0, 0);
+        _assertNoFailures();
+        assertEq(ok["flow_routeExit"], 2, "unreachable: flow_routeExit");
+        assertGt(ok["route_pushClaim"], 0, "unreachable: route_pushClaim");
+        assertProperties();
+    }
+
+    /// @dev Pool A's manager routing its own vault to pool C's, through the isolation handler's cross call, is pool A
+    ///      configuring itself, which the configuration check must excuse like any other pool A manager call.
+    function testReconOwnRouteThroughACrossCallRepro() public {
+        route_setRoutes(false);
+        isolation_aManagerCall(5, 1);
+        _assertNoFailures();
+        assertGt(ok["isolation_aManagerCall"], 0, "unreachable: isolation_aManagerCall");
+        assertProperties();
+    }
+
+    /// === Echidna Run 2026-12-07 === ///
+
+    // forge test --match-test testReconCancelRetainedRepro -vvvv
+    // Reproducer: echidna-vdk/reproducers/12320921822320422724.txt
+    function testReconCancelRetainedRepro() public {
+        flow_sharedWindow(0, 3, true);
+        hub_cancel(
+            0x634452489769a732ae9e7cd3d95747452da3c39658577363c7da5784aeecc4a,
+            0x11d0ffbfdcdee6a400bf9fa7c4cbe35227e78e52d05b01b69a11e002ff9486,
+            false
+        );
+        hub_cancelRetained(0x24dcd20fcd5005bb327d62bd5d7faf93f9b59b8cf18527ea356edb5b55a3ef0, 0x82, 0x50, false);
+        _assertNoFailures();
+    }
+
+    // forge test --match-test testReconEveryoneCanLeaveAfterUndrawnWithdrawalRepro -vvvv
+    // Reproducer: echidna-vdk/reproducers/16331627787987086661.txt
+    function testReconEveryoneCanLeaveAfterUndrawnWithdrawalRepro() public {
+        vault_instantTradeFor(0, 0, false, 0xd907359, 0);
+        basin_withdrawUndrawn(0x31554bc24f82164d81b);
+        basin_repayUnbooked(0, 0);
+        try this.exit_everyoneCanLeave(0) {
+            assertTrue(false, "the exit rehearsal recorded a failure");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), ExitRehearsalEnded.selector, "the handler reverted with another error");
+        }
+        _assertNoFailures();
+    }
+
+    // forge test --match-test testReconPolicySwapAfterUndrawnWithdrawalRepro -vvvv
+    // Reproducer: echidna-vdk/reproducers/14475993778994013193.txt
+    function testReconPolicySwapAfterUndrawnWithdrawalRepro() public {
+        basin_withdrawUndrawn(0xe9db364ef5204e239d949e16e81235a);
+        flow_conservedAcrossPrice(0, 0, 0xa9ff2046, 0, true, 0);
+        flow_basinDrawAndRepay(0, 0);
+        try this.exit_afterPolicySwap(0, 0) {
+            assertTrue(false, "the exit rehearsal recorded a failure");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), ExitRehearsalEnded.selector, "the handler reverted with another error");
+        }
+        _assertNoFailures();
+    }
+
+    // forge test --match-test testReconCappedExitAfterUndrawnWithdrawalRepro -vvvv
+    // Reproducer: echidna-vdk/reproducers/11857821531716739868.txt
+    function testReconCappedExitAfterUndrawnWithdrawalRepro() public {
+        basin_withdrawUndrawn(0x001c8584cde6bebae7f894ff020054145ce4ac0c30);
+        flow_conservedAcrossPrice(0, 0x7cd, 0xfede6099297cb5, 0, true, 0);
+        flow_basinDrawAndRepay(0, 0);
+        hook_cappedInstantExit(0, true, 0x4f3265f2f6422738ed);
+        _assertNoFailures();
+    }
+
+    // forge test --match-test testReconMaxExecutesAfterUndrawnWithdrawalRepro -vvvv
+    // Reproducer: echidna-vdk/reproducers/8485047870535301608.txt
+    function testReconMaxExecutesAfterUndrawnWithdrawalRepro() public {
+        basin_withdrawUndrawn(0x20414d112a3e9465b5224b6c0f2379ab9f180f1fa1f67400);
+        flow_conservedAcrossPrice(
+            0, 0x0015c09e089c982075e011b033331f02703854f976, 0x6dbc13228ea49ecb79e1aea2e, 0, true, 0
+        );
+        flow_basinDrawAndRepay(0x13b79324a346, 0);
+        vault_maxExecutes(0, true, 1);
+        _assertNoFailures();
+    }
+
+    // forge test --match-test testReconInstantTradeForOverAnUnhonouredBasinQuoteAt186Repro -vvvv
+    // Reproducer: echidna-vdk/reproducers/1535785828432650042.txt
+    function testReconInstantTradeForOverAnUnhonouredBasinQuoteAt186Repro() public {
+        basin_withdrawUndrawn(8939880050219076630560832);
+        flow_sharedWindow(
+            2941997665234638675866175000997931745529281520898183876,
+            8007535498778717502688507578142111456119125982721043490,
+            true
+        );
+        flow_basinDrawAndRepay(1401973563266111770904120710469598663743807892640272987, 95688892346391646963017);
+        basin_advertise(763540035688847840219339646074782356067843993169862084);
+        vault_instantTradeFor(
+            27023588617333476828830632501531443166626978530082,
+            0,
+            true,
+            17192388842188929741952891797370103352478717942328802428323234098,
+            1
+        );
+        _assertNoFailures();
+    }
+
+    // forge test --match-test testReconPolicySwapOverAnUnhonouredBasinQuoteAt186Repro -vvvv
+    // Reproducer: echidna-vdk/reproducers/1565280956977282873.txt
+    function testReconPolicySwapOverAnUnhonouredBasinQuoteAt186Repro() public {
+        basin_withdrawUndrawn(8286267646148940526691094);
+        flow_sharedProRataAcrossPrice(0, 0, 0, 0, true);
+        flow_basinDrawAndRepay(0, 715487635255071217728254);
+        basin_advertise(1012267362254313681524499);
+        try this.exit_afterPolicySwap(0, 0) {
+            assertTrue(false, "the exit rehearsal recorded a failure");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), ExitRehearsalEnded.selector, "the handler reverted with another error");
+        }
+        _assertNoFailures();
+    }
+
+    // forge test --match-test testReconEveryoneCanLeaveOverAnUnhonouredBasinQuoteAt186Repro -vvvv
+    // Reproducer: echidna-vdk/reproducers/6071972745902410648.txt
+    function testReconEveryoneCanLeaveOverAnUnhonouredBasinQuoteAt186Repro() public {
+        flow_sharedWindow(0, 0, true);
+        basin_withdrawUndrawn(9000612587567607299860644);
+        flow_sharedProRataAcrossPrice(0, 0, 0, 0, false);
+        basin_advertise(1000245698787443383173044);
+        try this.exit_everyoneCanLeave(0) {
+            assertTrue(false, "the exit rehearsal recorded a failure");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), ExitRehearsalEnded.selector, "the handler reverted with another error");
+        }
+        _assertNoFailures();
+    }
+
+    // forge test --match-test testReconCappedExitOverAnUnhonouredBasinQuoteAt186Repro -vvvv
+    // Reproducer: echidna-vdk/reproducers/7105096751642320971.txt
+    function testReconCappedExitOverAnUnhonouredBasinQuoteAt186Repro() public {
+        basin_withdrawUndrawn(8800026190035799740160428);
+        flow_sharedWindow(139414987353312154881319140, 68238616963105407726972050674, true);
+        flow_basinDrawAndRepay(87, 200149048103689079313036);
+        basin_advertise(1036751592279961643617974);
+        hook_cappedInstantExit(76106716428896006557499208633805, true, 15131193748156459819512194417984);
+        _assertNoFailures();
+    }
+
+    // forge test --match-test testReconMaxExecutesOverAnUnhonouredBasinQuoteAt186Repro -vvvv
+    // Reproducer: echidna-vdk/reproducers/9231098858173670686.txt
+    function testReconMaxExecutesOverAnUnhonouredBasinQuoteAt186Repro() public {
+        basin_withdrawUndrawn(8404603196459935257737399);
+        flow_sharedProRataAcrossPrice(
+            30849356329983425780419711511943289785426476523535107215669356429057417611675, 17961, 958372, 240, true
+        );
+        flow_basinDrawAndRepay(
+            11318868437446389308594088839238428699787825340202295252821772356354881503,
+            570640686758772213737176639578548810
+        );
+        basin_advertise(1993023517284363553972043087072124148036193717885602375878043086362966237724);
+        vault_maxExecutes(0, true, 1);
+        _assertNoFailures();
     }
 }

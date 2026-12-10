@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {AmpleEscrow, IsContract, MockERC20, MockShareToken} from "./Vault.t.sol";
 
 import {D18} from "../../src/misc/types/D18.sol";
+import {MathLib} from "../../src/misc/libraries/MathLib.sol";
 import {ReentrancyProtection} from "../../src/misc/ReentrancyProtection.sol";
 
 import {PoolId} from "../../src/core/types/PoolId.sol";
@@ -658,6 +659,43 @@ contract LiquidityRouteIntegrationTest is Test {
             IAsyncVault(address(_vaultWithRoute(address(new PositionMovingRoute(asset, share, holder, 10e18)))));
         vm.prank(holder);
         assertEq(still.redeem(5e18, receiver), 5e6, "with the position left whole, the exit pays");
+    }
+
+    /// @dev Converted to shares rounded up and back to assets, the `uint128` ceiling overflows at a share price above the
+    ///      asset's; a pool routing into this vault reads the revert as no capacity.
+    function testWithdrawCapacityRevertsWhenTheRouteQuotesTheCeiling() public {
+        IAsyncVault priced = IAsyncVault(address(_vaultInAsset(new MockERC20(18))));
+        vm.mockCall(oracle, abi.encodeWithSelector(IVaultOracle.prices.selector), abi.encode(ONE, D18.wrap(2e18), true));
+        vm.mockCall(spoke, abi.encodeWithSelector(ISpoke.availableBalanceOf.selector), abi.encode(uint128(0)));
+
+        route.setAvailable(1_000e18);
+        assertEq(priced.withdrawCapacity(controller), 1_000e18, "an ordinary quote reads through");
+
+        route.setAvailable(type(uint128).max);
+        vm.expectRevert(MathLib.Uint128_Overflow.selector);
+        priced.withdrawCapacity(controller);
+    }
+
+    function _vaultInAsset(MockERC20 asset_) internal returns (Vault) {
+        return new Vault(
+            POOL,
+            SC,
+            address(asset_),
+            ASSET_ID,
+            IShareToken(address(share)),
+            VaultConfig({
+                foldHorizon: 0,
+                spoke: ISpoke(spoke),
+                spokeRegistry: ISpokeRegistry(spokeRegistry),
+                plugins: VaultPlugins({
+                    oracle: IVaultOracle(oracle),
+                    instantPolicy: IInstantPolicy(instantPolicy),
+                    requestPolicy: IRequestPolicy(address(requestPolicy)),
+                    liquidityRoute: ILiquidityRoute(address(route)),
+                    settlementObserver: ISettlementObserver(address(0))
+                })
+            })
+        );
     }
 
     function _vaultWithRoute(address route_) internal returns (Vault) {

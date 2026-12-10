@@ -332,8 +332,10 @@ abstract contract VaultAssuranceTargets is StandardsTargets {
         tr.before = _balances(tr.actor, tr.receiver);
         FeeProbe memory probe = _feeBegin(tr.vault, tr.actor, tr.receiver);
         bool receiverOpen = !tr.isDeposit || _maxDepositOf(tr.vault, tr.receiver) != 0;
+        _orderBegin(probe);
         (bool success, bytes memory ret) =
             _callAs(tr.actor, address(tr.vault), _tradeCall(tr.receiver, tr.amount, tr.flag, tr.isDeposit));
+        _orderEnd(probe, success, tr.isDeposit);
         if (tr.isDeposit) {
             vm.prank(tr.actor);
             usdc.approve(address(tr.vault), 0);
@@ -360,6 +362,7 @@ abstract contract VaultAssuranceTargets is StandardsTargets {
     function _mayRefuse(Trade memory tr, bool receiverOpen) internal view returns (bool) {
         if (frozen[tr.receiver] || !_isMember(tr.receiver) || !receiverOpen) return true;
         if (_gatedOut(tr)) return true;
+        if (!tr.isDeposit && _venueMisquotes(tr.vault)) return true;
         if (!tr.flag && tr.quote == 0) return true;
         if (tr.isDeposit && tr.receiver != tr.actor) {
             return _maxDepositOf(tr.vault, tr.receiver) < (tr.flag ? tr.quote : tr.amount);

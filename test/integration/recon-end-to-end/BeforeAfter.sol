@@ -37,6 +37,16 @@ abstract contract BeforeAfter is Setup {
         bool isDeposit;
     }
 
+    /// @dev The acting vault's async state around an instant trade: every tracked bucket the caller has no stake in and
+    ///      every hub order, hashed, and the caller's own buckets and stakes, which its horizon fold may move.
+    struct AsyncPrint {
+        bool on;
+        bytes32 others;
+        uint96[] mine;
+        Bucket[] buckets;
+        Contribution[] stakes;
+    }
+
     struct Vars {
         uint256[5] pricePerShare;
         D18 spokeSharePrice;
@@ -77,6 +87,10 @@ abstract contract BeforeAfter is Setup {
     mapping(address vault => mapping(bool isDeposit => uint256)) internal ghost_requested;
     mapping(address vault => mapping(bool isDeposit => uint256)) internal ghost_fulfilledGross;
     mapping(address vault => mapping(bool isDeposit => uint256)) internal ghost_cancelledGross;
+
+    // What `route_donate` left at each route, in USDC and in pool C shares
+    mapping(address route => uint256) internal ghost_routeDonatedAssets;
+    uint256 internal ghost_routeDonatedShares;
 
     // Instant-lane fees: what the recipient received in the actions the fee checks cover, what the policy quoted for
     // them, and what its balance moved by outside them
@@ -129,10 +143,14 @@ abstract contract BeforeAfter is Setup {
     ///      few, and a rehearsal that must fit one call's gas is not judged at all.
     uint8 internal siblingBudget;
     uint8 internal constant SIBLING_CHECKS_PER_CALL = 2;
+    /// @dev Inside a rehearsal that must fit one call's gas: the per-trade cash and async probes stand down, as the
+    ///      sibling check does.
+    bool internal rehearsing;
 
     modifier updateGhosts(OpType op) {
         if (ghostDepth++ == 0) {
             siblingBudget = SIBLING_CHECKS_PER_CALL;
+            rehearsing = false;
             currentOperation = op;
             sampledVault = uint8(sampleCounter++ % vaults.length);
             _snapshot(_before);
@@ -142,10 +160,13 @@ abstract contract BeforeAfter is Setup {
             _feeSkippedInCall = false;
             _feeNoInstantInCall = false;
             if (op == OpType.PRICE || op == OpType.TERMS) _claimsBefore = _claimsFingerprint(sampledVault);
+            _recordWrites();
         }
         _;
         if (--ghostDepth == 0) {
+            _checkRouterWrites();
             _snapshot(_after);
+            _checkConfigFixed();
             int256 feeGap = int256(usdc.balanceOf(FEE_RECIPIENT)) - int256(_feeBalanceBefore + _feeCoveredInCall);
             _checkFeeGap(feeGap);
             ghost_feeUncovered += feeGap;
@@ -154,8 +175,20 @@ abstract contract BeforeAfter is Setup {
         }
     }
 
+    /// @dev Storage-write recording around one call, which needs `vm.accesses`: only the Foundry harness implements
+    ///      them, the fuzzers' cheatcode sets have none.
+    function _recordWrites() internal virtual {}
+
+    function _checkRouterWrites() internal virtual {}
+
     /// @dev Implemented with the properties; must not revert.
     function _checkClaimsFixed() internal virtual;
+
+    /// @dev The fingerprint of pool A's configuration at the end of the last call, which is where this call began, so one
+    ///      read per call judges it. Implemented with the properties; must not revert.
+    bytes32 internal _configLast;
+
+    function _checkConfigFixed() internal virtual;
 
     /// @dev What the fee recipient was paid in a call beyond what its checked actions account for. Implemented with
     ///      the fee properties; must not revert.

@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {ERC20Basin} from "./mocks/ERC20Basin.sol";
+import {RecordingERC20} from "./mocks/RecordingERC20.sol";
 import {CountingObserver} from "./mocks/CountingObserver.sol";
 import {EvilVaultFactory} from "./mocks/EvilVaultFactory.sol";
 import {HostileUnderlying} from "./mocks/HostileUnderlying.sol";
@@ -194,7 +195,7 @@ abstract contract Setup is BaseSetup {
     ERC20Basin internal basin;
 
     // Pools
-    ERC20 internal usdc;
+    RecordingERC20 internal usdc;
     AssetId internal usdcId;
     AssetId internal cShareId;
     AssetId internal basinLiabilityId;
@@ -240,6 +241,9 @@ abstract contract Setup is BaseSetup {
     /// @dev Who the handlers made a sponsor of a vault, kept apart from the policy's own list so the consent property
     ///      does not ask the contract under test
     mapping(address vault => mapping(address who => bool)) internal ghostSponsor;
+    /// @dev Whether the current call configured pool A through its manager or the basin LP, the only paths that may
+    ///      change pool A's configuration on the shared vault singletons
+    bool internal configByManager;
     IAsyncVault internal rebateVault;
     RebatingInstantPolicy internal rebatingPolicy;
 
@@ -289,7 +293,7 @@ abstract contract Setup is BaseSetup {
         _wireCore();
         _deployPeriphery();
 
-        usdc = new ERC20(USDC_DECIMALS);
+        usdc = new RecordingERC20(USDC_DECIMALS);
         vm.prank(OUTSIDER);
         spoke.registerAsset(CENTRIFUGE_ID, address(usdc), 0, REFUND);
         usdcId = newAssetId(CENTRIFUGE_ID, 1);
@@ -891,6 +895,8 @@ abstract contract Setup is BaseSetup {
     }
 
     function _managerCall(PoolId poolId, address target, bytes memory payload) internal {
+        bool consent = poolId.raw() == poolC.raw() && target == address(vaultRoute);
+        if (poolId.raw() == poolA.raw() || consent) configByManager = true;
         _authorizeManagerCall(poolId, target, payload);
         _fm();
         hub.managerCall(poolId, CENTRIFUGE_ID, target.toBytes32(), payload, 0, 0, REFUND);
@@ -934,6 +940,13 @@ abstract contract Setup is BaseSetup {
     function _overReserved() internal view returns (bool) {
         (uint128 total, uint128 reserved) = _escrow(poolA).holding(scA, address(usdc), 0);
         return reserved > total;
+    }
+
+    /// @dev The basin vault's route offers what the venue quotes, so while the venue quotes more than it holds an exit
+    ///      the route funds can revert at the reported maximum. The venue is the pool's choice, so liveness is asserted
+    ///      outside that state; atomicity and accounting are not excused.
+    function _venueMisquotes(IAsyncVault vault) internal view returns (bool) {
+        return address(vault) == address(vaults[3]) && basin.advertised() > usdc.balanceOf(address(basin));
     }
 
     function _escrow(PoolId poolId) internal view returns (IEscrow) {

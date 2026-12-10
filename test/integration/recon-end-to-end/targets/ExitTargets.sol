@@ -96,6 +96,7 @@ abstract contract ExitTargets is FlowTargets {
 
     function _everyoneCanLeave(uint256 seed, uint256 budget) internal returns (Rescue memory s) {
         siblingBudget = 0;
+        rehearsing = true;
         s.gas0 = gasleft();
         s.budget = budget;
         s.start = seed;
@@ -263,7 +264,9 @@ abstract contract ExitTargets is FlowTargets {
                 }
                 uint256 max = vault.maxRedeem(actor);
                 if (max == 0) continue;
-                t(_instant(vault, actor, max, false, false), "an instant redemption at the reported maximum reverted");
+                bool misquoted = _venueMisquotes(vault);
+                bool exited = _instant(vault, actor, max, false, false);
+                t(exited || misquoted, "an instant redemption at the reported maximum reverted");
                 s.instantExits++;
             }
         }

@@ -3,8 +3,11 @@ pragma solidity 0.8.28;
 
 import {VaultTargets} from "./VaultTargets.sol";
 
+import {D18} from "../../../../src/misc/types/D18.sol";
 import {IERC20} from "../../../../src/misc/interfaces/IERC20.sol";
+import {MathLib} from "../../../../src/misc/libraries/MathLib.sol";
 
+import {VaultPricingLib} from "../../../../src/vaults/libraries/VaultPricingLib.sol";
 import {IAsyncVault, IVaultErrors} from "../../../../src/vaults/interfaces/IAsyncVault.sol";
 import {IRequestPolicy} from "../../../../src/vaults/policies/interfaces/IVaultPlugins.sol";
 
@@ -70,6 +73,53 @@ abstract contract StandardsTargets is VaultTargets {
         }
     }
 
+    /// @dev Every vault on the spoke oracle converts at the registry's prices through the pricing library, whatever
+    ///      the oracle's verdict, and an instant vault's deposit preview, on a valid price, is that conversion of the
+    ///      amount less the reserve policy's fee.
+    function property_conversionsAnchorToTheRegistry() public {
+        D18 ppa = spokeRegistry.pricePoolPerAsset(poolA, scA, usdcId, false);
+        D18 pps = spokeRegistry.pricePoolPerShare(poolA, scA, false);
+        uint128[2] memory assetAmounts = [uint128(ONE_ASSET), 37 * uint128(ONE_ASSET) + 3];
+        uint128[2] memory shareAmounts = [uint128(ONE_SHARE), 3 * uint128(ONE_SHARE) / 10 + 1];
+        for (uint256 v; v < vaults.length; v++) {
+            IAsyncVault vault = vaults[v];
+            if (address(vault.oracle()) != address(spokeOracle)) continue;
+            for (uint256 i; i < 2; i++) {
+                _anchoredShares(vault, assetAmounts[i], ppa, pps);
+                _anchoredAssets(vault, shareAmounts[i], ppa, pps);
+                if (v == 2 || v == 3) _anchoredPreview(vault, assetAmounts[i], ppa, pps);
+            }
+        }
+    }
+
+    function _anchoredShares(IAsyncVault vault, uint128 x, D18 ppa, D18 pps) internal {
+        (bool ok, uint256 shares) = _staticQuote(address(vault), vault.convertToShares.selector, x);
+        if (!ok) return;
+        uint256 anchor = pps.isZero() ? 0 : _shares(x, ppa, pps);
+        eq(shares, anchor, "convertToShares is not the registry's price");
+    }
+
+    function _anchoredAssets(IAsyncVault vault, uint128 s, D18 ppa, D18 pps) internal {
+        (bool ok, uint256 assets) = _staticQuote(address(vault), vault.convertToAssets.selector, s);
+        if (!ok) return;
+        uint256 anchor = ppa.isZero()
+            ? 0
+            : VaultPricingLib.toAssets(s, usdc.decimals(), shareA.decimals(), ppa, pps, MathLib.Rounding.Down);
+        eq(assets, anchor, "convertToAssets is not the registry's price");
+    }
+
+    function _anchoredPreview(IAsyncVault vault, uint128 x, D18 ppa, D18 pps) internal {
+        if (!_oracleValid() || address(vault.instantPolicy()) != address(reserveInstantPolicy)) return;
+        (bool ok, uint256 shares) = _probe(vault, vault.previewDeposit.selector, x);
+        if (!ok) return;
+        (int128 fee,) = reserveInstantPolicy.quoteInstantDeposit(address(vault), PROBE, PROBE, x, false);
+        eq(shares, _shares(x - uint128(fee), ppa, pps), "previewDeposit is not the conversion of the net");
+    }
+
+    function _shares(uint128 x, D18 ppa, D18 pps) internal view returns (uint256) {
+        return VaultPricingLib.toShares(x, usdc.decimals(), shareA.decimals(), ppa, pps, MathLib.Rounding.Down);
+    }
+
     /// @dev Each preview rounds against the one asking, against the conversion, and the eight roundtrips of the
     ///      instant lane never gain: every one is an inequality between previews, so none can be gamed by fees,
     ///      the oracle price or the decimal gap. Asked as an account with nothing to claim, on a valid price.
@@ -122,6 +172,36 @@ abstract contract StandardsTargets is VaultTargets {
             (bool ok, uint256 burned) = _probe(vault, vault.previewWithdraw.selector, mintAssets);
             if (ok) gte(burned, s, "minting then withdrawing those assets burned fewer shares than were minted");
         }
+    }
+
+    /// @dev The reserve policy's fee is on the gross either way round: grossing a net up and charging that gross agree
+    ///      exactly, grossing up a charged net never costs more than the charge, and neither falls below the rate.
+    function property_instantFeeIsOnTheGross() public {
+        uint128[4] memory amounts = [uint128(1), 7, 37e6 + 3, 1e30];
+        for (uint256 v = 2; v < 4; v++) {
+            address vault = address(vaults[v]);
+            (, uint16 depositBps, uint16 redeemBps,,,,) = reserveInstantPolicy.config(vault);
+            for (uint256 i; i < amounts.length; i++) {
+                _feeOnTheGross(vault, amounts[i], depositBps, true);
+                _feeOnTheGross(vault, amounts[i], redeemBps, false);
+            }
+        }
+    }
+
+    function _feeOnTheGross(address vault, uint128 n, uint16 bps, bool isDeposit) internal {
+        uint128 feeIn = _policyFee(vault, n, false, isDeposit);
+        uint128 feeOut = _policyFee(vault, n, true, isDeposit);
+        eq(_policyFee(vault, n + feeOut, false, isDeposit), feeOut, "a grossed-up fee is not the fee on its gross");
+        lte(_policyFee(vault, n - feeIn, true, isDeposit), feeIn, "grossing up a charged net cost more than the charge");
+        gte(uint256(feeIn) * MathLib.BPS, uint256(n) * bps, "an exact-in fee fell below its rate");
+        gte(uint256(feeOut) * (MathLib.BPS - bps), uint256(n) * bps, "an exact-out fee fell below its rate");
+    }
+
+    function _policyFee(address vault, uint128 n, bool exactOut, bool isDeposit) internal view returns (uint128) {
+        int128 fee;
+        if (isDeposit) (fee,) = reserveInstantPolicy.quoteInstantDeposit(vault, PROBE, PROBE, n, exactOut);
+        else (fee,) = reserveInstantPolicy.quoteInstantRedeem(vault, PROBE, PROBE, n, exactOut);
+        return uint128(fee);
     }
 
     /// @dev A preview as the probe account, which has nothing to claim.
@@ -178,8 +258,9 @@ abstract contract StandardsTargets is VaultTargets {
             if (max == 0) return;
         }
 
+        bool misquoted = !isDeposit && _venueMisquotes(vault);
         bool success = _instant(vault, actor, max, flag, isDeposit);
-        t(success, "a call at the reported maximum reverted");
+        t(success || misquoted, "a call at the reported maximum reverted");
         _ok("vault_maxExecutes");
     }
 
@@ -220,6 +301,39 @@ abstract contract StandardsTargets is VaultTargets {
                 _answers(address(vault), abi.encodeCall(vault.claimableDepositRequest, (0, askers[i])));
                 _answers(address(vault), abi.encodeCall(vault.claimableRedeemRequest, (0, askers[i])));
             }
+        }
+    }
+
+    /// @dev ERC-7540's request views are about the controller they name, not the account asking: each answers the same
+    ///      to the controller, a stranger and a contract. One vault per call (the sampled one), every actor, the pending
+    ///      views at id 0 and every id tracked on it, since the four views over every vault and id cost about 9M.
+    function property_requestViewsIgnoreTheCaller() public {
+        uint8 v = uint8(sampleCounter % vaults.length);
+        IAsyncVault vault = vaults[v];
+        for (uint256 a; a < actors.length; a++) {
+            address controller = actors[a];
+            _sameForEveryone(vault, controller, abi.encodeCall(vault.claimableDepositRequest, (0, controller)));
+            _sameForEveryone(vault, controller, abi.encodeCall(vault.claimableRedeemRequest, (0, controller)));
+            _sameForEveryone(vault, controller, abi.encodeCall(vault.pendingDepositRequest, (0, controller)));
+            _sameForEveryone(vault, controller, abi.encodeCall(vault.pendingRedeemRequest, (0, controller)));
+            for (uint256 i; i < reqs.length; i++) {
+                if (reqs[i].vault != v) continue;
+                uint256 id = reqs[i].requestId;
+                _sameForEveryone(vault, controller, abi.encodeCall(vault.pendingDepositRequest, (id, controller)));
+                _sameForEveryone(vault, controller, abi.encodeCall(vault.pendingRedeemRequest, (id, controller)));
+            }
+        }
+    }
+
+    function _sameForEveryone(IAsyncVault vault, address controller, bytes memory data) internal {
+        address[4] memory askers = [controller, PROBE, OUTSIDER, address(vaults[0])];
+        bytes memory first;
+        for (uint256 i; i < askers.length; i++) {
+            vm.prank(askers[i]);
+            (bool success, bytes memory ret) = address(vault).staticcall(data);
+            t(success, "a request view reverted");
+            if (i == 0) first = ret;
+            else t(keccak256(ret) == keccak256(first), "a request view answered differently by caller");
         }
     }
 

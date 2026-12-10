@@ -318,8 +318,8 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         return byShares ? vault.maxRedeem(actor) : vault.maxWithdraw(actor);
     }
 
-    /// @dev A claim one unit past the maximum. In the unit the ledger keeps (shares on the deposit side,
-    ///      assets on the redeem side) it must revert; in the converted unit rounding may still fit it.
+    /// @dev A claim one unit past the maximum must revert in either unit: the ledger keeps both, and an async `max*`
+    ///      reports the whole of one of them or nothing, which is the bound the claim checks.
     function _claimPastMax(IAsyncVault vault, address actor, uint256 max, bool isDeposit, bool byShares) internal {
         bytes memory data = isDeposit
             ? byShares
@@ -332,7 +332,7 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         uint256 assetsBefore = usdc.balanceOf(actor);
         (bool success,) = _callAs(actor, address(vault), data);
         if (!success) return _reverted("vault_claimPastMax");
-        t(isDeposit != byShares, "a claim past the maximum went through");
+        t(false, "a claim past the maximum went through");
         uint256 sharesGained =
             _nonNegativeDelta(shareA.balanceOf(actor), sharesBefore, "a claim past the maximum took shares");
         uint256 assetsGained =
@@ -574,7 +574,11 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         uint256 assetsBefore = usdc.balanceOf(actor);
         (bool quoted, uint256 quote) = _quote(vault, actor, amount, flag, isDeposit);
         FeeProbe memory probe = _feeBegin(vault, actor, actor);
+        if (!isDeposit) probe.cash = _exitBegin(vault, actor);
+        probe.lanes = _asyncBegin(vault, actor);
+        _orderBegin(probe);
         (success,) = _callAs(actor, address(vault), _instantCall(actor, amount, flag, isDeposit));
+        _orderEnd(probe, success, isDeposit);
         if (isDeposit) {
             vm.prank(actor);
             usdc.approve(address(vault), 0);
@@ -587,6 +591,9 @@ abstract contract VaultTargets is BaseTargetFunctions, Properties {
         t(!frozen[actor], "a frozen investor used an instant lane");
         _checkLane(vault, actor, isDeposit);
         _feeEnd(probe, vault, actor, actor, amount, flag, isDeposit);
+        if (!isDeposit) _exitIsCash(probe.cash, vault, actor);
+        else _reserveCapped(probe, vault);
+        _asyncUntouched(probe.lanes, vault, actor);
         _checkNonDilution(vault, bystander, actor, sharesBefore, assetsBefore, isDeposit);
         if (quoted) _checkQuote(quote, actor, sharesBefore, assetsBefore, flag, isDeposit);
         _ok(action);

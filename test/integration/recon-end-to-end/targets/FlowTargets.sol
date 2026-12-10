@@ -4,6 +4,8 @@ pragma solidity 0.8.28;
 import {HubTargets} from "./HubTargets.sol";
 import {VaultTargets} from "./VaultTargets.sol";
 
+import {D18} from "../../../../src/misc/types/D18.sol";
+
 import {IAsyncVault} from "../../../../src/vaults/interfaces/IAsyncVault.sol";
 
 import {vm} from "@chimera/Hevm.sol";
@@ -82,6 +84,8 @@ abstract contract FlowTargets is VaultTargets, HubTargets {
         public
         updateGhosts(OpType.MANAGER)
     {
+        // One sibling check, on the first request: a second costs about 2.4M late in a run, which the per-call checks need
+        siblingBudget = 1;
         uint256 windowId;
         for (uint256 i; i < actors.length; i++) {
             address actor = actors[i];
@@ -128,6 +132,67 @@ abstract contract FlowTargets is VaultTargets, HubTargets {
         uint256 widest = open[0] > open[1] ? open[0] : open[1];
         if (widest > ghost_widestNotice) ghost_widestNotice = widest;
         _ok("keeper_flushNoticeWindows");
+    }
+
+    /// @dev Into one lane and out through the other, on an instant vault, while the oracle quotes the hub's own prices:
+    ///      an instant deposit redeemed by an async request, or an async deposit redeemed instantly. Both lanes price at
+    ///      the same pair, both round against the investor and both charge fees, so the round trip gives the investor
+    ///      back no more than it put in. Out of scope when the prices differ (a lagging oracle), so that is not tried.
+    function flow_crossLaneRoundTrip(uint256 actorSeed, bool basinVault, uint256 amount, bool instantIn)
+        public
+        updateGhosts(OpType.MANAGER)
+    {
+        uint8 v = basinVault ? 3 : 2;
+        IAsyncVault vault = vaults[v];
+        address actor = _instantActor(actorSeed, vault, true);
+        if (frozen[actor] || !_healthy(vault, actor) || _inAsync(vault, actor, true) || _inAsync(vault, actor, false)) {
+            return;
+        }
+        if (!_lanesPriceAlike()) return;
+        uint256 assetsBefore = usdc.balanceOf(actor);
+        uint256 sharesBefore = shareA.balanceOf(actor);
+        uint256 cap = instantIn ? _min(vault.maxDeposit(actor), assetsBefore) : assetsBefore;
+        if (cap < _dust(true)) return;
+        amount = between(amount, _dust(true), cap);
+
+        bool done = instantIn ? _instantThenAsync(v, actor, amount) : _asyncThenInstant(v, actor, amount);
+        if (!done) return _reverted("flow_crossLaneRoundTrip");
+        eq(shareA.balanceOf(actor), sharesBefore, "a round trip across the lanes left shares behind");
+        lte(usdc.balanceOf(actor), assetsBefore, "a round trip across the lanes paid back more than it took in");
+        _ok("flow_crossLaneRoundTrip");
+    }
+
+    function _instantThenAsync(uint8 v, address actor, uint256 amount) internal returns (bool) {
+        uint256 held = shareA.balanceOf(actor);
+        if (!_instantTrade(vaults[v], actor, amount, false, true)) return false;
+        uint256 shares = shareA.balanceOf(actor) - held;
+        if (shares == 0) return false;
+        (bool requested, uint256 requestId) = _requestRedeem(actor, actor, v, shares);
+        return requested && _settleWhole(Req(v, requestId, false)) && _claimAll(vaults[v], actor, 1);
+    }
+
+    function _asyncThenInstant(uint8 v, address actor, uint256 amount) internal returns (bool) {
+        uint256 held = shareA.balanceOf(actor);
+        (bool requested, uint256 requestId) = _requestDeposit(actor, actor, v, amount);
+        if (!requested || !_settleWhole(Req(v, requestId, true)) || !_claimAll(vaults[v], actor, 1)) return false;
+        uint256 shares = shareA.balanceOf(actor) - held;
+        if (shares == 0 || vaults[v].maxRedeem(actor) < shares) return false;
+        return _instantTrade(vaults[v], actor, shares, false, false);
+    }
+
+    /// @dev The whole order filled at once, so every share the round trip made is answered.
+    function _settleWhole(Req memory r) internal returns (bool) {
+        if (!_flushQueued(r)) return false;
+        uint128 outstanding = _outstanding(r);
+        return outstanding >= _dust(r.isDeposit) && _fulfill(r, outstanding) && _outstanding(r) == 0;
+    }
+
+    /// @dev The oracle vouches for the pair and it is the hub's own, neither price zero.
+    function _lanesPriceAlike() internal view returns (bool) {
+        (D18 ppa, D18 pps, bool valid) = spokeOracle.prices(poolA, scA, usdcId);
+        (D18 hubPps,) = shareClassManager.pricePoolPerShare(poolA, scA);
+        return valid && !ppa.isZero() && !pps.isZero() && ppa.raw() == hub.pricePoolPerAsset(poolA, scA, usdcId).raw()
+            && pps.raw() == hubPps.raw();
     }
 
     //----------------------------------------------------------------------------------------------
@@ -194,17 +259,27 @@ abstract contract FlowTargets is VaultTargets, HubTargets {
     }
 
     /// @dev The filled side of the controller's ledger, without its refunds: what claiming all of `converted` pays,
-    ///      as the controller's own preview quotes it. A fully-async vault quotes no one, so there it is read off the
-    ///      ledger, refunds included: the lower bound it gives can then buy nothing, and that part claim reverts.
+    ///      as the controller's own preview quotes it. A fully-async vault quotes no one, and its views count the refunds
+    ///      in, so there it is read from storage; zero, so the whole ledger is claimed, while the views count a slice
+    ///      storage does not hold yet.
     function _filledSide(IAsyncVault vault, address actor, uint256 converted, bool isDeposit)
         internal
         returns (uint256)
     {
-        if (address(vault.instantPolicy()) == address(0)) {
-            return isDeposit ? vault.claimableMint(actor) : vault.claimableWithdraw(actor);
-        }
+        if (address(vault.instantPolicy()) == address(0)) return _storedFill(vault, actor, isDeposit);
         vm.prank(actor);
         return isDeposit ? vault.previewDeposit(converted) : vault.previewRedeem(converted);
+    }
+
+    /// @dev `depositShares` is the low half of the first ledger slot and `redeemAssets` of the second; `refundShares`
+    ///      and `refundAssets` are the halves of the third.
+    function _storedFill(IAsyncVault vault, address actor, bool isDeposit) internal returns (uint256 filled) {
+        bytes32 base = keccak256(abi.encode(actor, INVESTMENTS_SLOT));
+        filled = uint128(uint256(vm.load(address(vault), isDeposit ? base : bytes32(uint256(base) + 1))));
+        uint256 refunds = uint256(vm.load(address(vault), bytes32(uint256(base) + 2)));
+        uint256 refund = isDeposit ? uint128(refunds) : refunds >> 128;
+        uint256 claimable = isDeposit ? vault.claimableMint(actor) : vault.claimableWithdraw(actor);
+        if (filled + refund != claimable) return 0;
     }
 
     function _foldOne(uint8 v, uint96 localId, address controller) internal {

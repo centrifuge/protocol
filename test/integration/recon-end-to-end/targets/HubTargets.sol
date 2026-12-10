@@ -8,13 +8,15 @@ import {MathLib} from "../../../../src/misc/libraries/MathLib.sol";
 import {AccountId} from "../../../../src/core/types/AccountId.sol";
 import {RequestId} from "../../../../src/core/types/RequestId.sol";
 import {PricingLib} from "../../../../src/core/libraries/PricingLib.sol";
+import {IEscrow} from "../../../../src/core/spoke/interfaces/IEscrow.sol";
 import {JournalEntry} from "../../../../src/core/hub/interfaces/IAccounting.sol";
 
 import {UpdateRestrictionMessageLib} from "../../../../src/token/hooks/libraries/UpdateRestrictionMessageLib.sol";
 
-import {Bucket, IAsyncVault} from "../../../../src/vaults/interfaces/IAsyncVault.sol";
 import {FeeManagerAction} from "../../../../src/vaults/hub/interfaces/IFeeRequestManager.sol";
 import {IReserveInstantPolicy} from "../../../../src/vaults/policies/interfaces/IVaultPlugins.sol";
+import {OrderBookAction, Cancellation} from "../../../../src/vaults/hub/interfaces/IOrderBook.sol";
+import {Bucket, IAsyncVault, REASON_REDEEM} from "../../../../src/vaults/interfaces/IAsyncVault.sol";
 import {IVaultLiquidityRoute} from "../../../../src/vaults/liquidity/interfaces/IVaultLiquidityRoute.sol";
 
 import {vm} from "@chimera/Hevm.sol";
@@ -160,13 +162,104 @@ abstract contract HubTargets is BaseTargetFunctions, Properties {
             _reverted("hub_cancel");
             return false;
         }
-        _recordCancel(r, gross, settledBefore, claimableBefore, actorsBefore);
+        _recordCancel(r, gross, gross, settledBefore, claimableBefore, actorsBefore);
         _ok("hub_cancel");
+    }
+
+    /// @dev A cancellation sent to the OrderBook directly, as the pool's manager may, retaining part of the gross: the
+    ///      FeeRequestManager's path always refunds all of it.
+    function hub_cancelRetained(uint256 reqSeed, uint256 amount, uint256 netSeed, bool full)
+        public
+        updateGhosts(OpType.MANAGER)
+    {
+        (Req memory r, uint128 outstanding) = _pickOrder(reqSeed, false);
+        if (outstanding == 0) return;
+        uint128 gross = full ? outstanding : uint128(between(amount, 1, outstanding));
+        _cancelRetained(r, gross, uint128(between(netSeed, 0, gross - 1)));
+    }
+
+    function _cancelRetained(Req memory r, uint128 gross, uint128 net) internal {
+        _feeNoInstantInCall = true;
+        Bucket memory settledBefore = vaults[r.vault].bucket(uint96(r.requestId));
+        uint256[2] memory claimableBefore;
+        (claimableBefore[0], claimableBefore[1]) = _claimable(r.vault);
+        uint256[6] memory actorsBefore = _actorClaimable(r.vault);
+        Retained memory before = _retained(r);
+        bytes memory payload = abi.encode(
+            uint8(OrderBookAction.Cancel),
+            Cancellation(r.isDeposit, scA, usdcId, RequestId.wrap(r.requestId), gross, net, 0, REFUND)
+        );
+        _authorizeManagerCall(poolA, address(orderBook), payload);
+        _fm();
+        (bool success,) = address(hub)
+            .call(
+                abi.encodeCall(
+                    hub.managerCall, (poolA, CENTRIFUGE_ID, address(orderBook).toBytes32(), payload, 0, 0, REFUND)
+                )
+            );
+        if (!success) return _reverted("hub_cancelRetained");
+        _recordCancel(r, gross, net, settledBefore, claimableBefore, actorsBefore);
+        _checkRetained(r, gross, net, before);
+        _ok("hub_cancelRetained");
+    }
+
+    struct Retained {
+        uint128 outstanding;
+        uint128 requestReserved;
+        uint128 redeemReserved;
+        uint256 supply;
+        uint256 escrowShares;
+        int256 accounted;
+    }
+
+    function _retained(Req memory r) internal view returns (Retained memory s) {
+        IEscrow escrow = _escrow(poolA);
+        address vault = address(vaults[r.vault]);
+        s.outstanding = _outstanding(r);
+        s.requestReserved = escrow.reservedBy(scA, vault, _depositReason(uint96(r.requestId)), address(usdc), 0);
+        s.redeemReserved = escrow.reservedBy(scA, vault, REASON_REDEEM, address(usdc), 0);
+        s.supply = shareA.totalSupply();
+        s.escrowShares = shareA.balanceOf(address(escrow));
+        (uint128 total, uint128 reserved) = escrow.holding(scA, address(usdc), 0);
+        s.accounted = int256(uint256(total)) - int256(uint256(reserved));
+    }
+
+    /// @dev What a cancellation retaining `gross - net` moves: the order falls by the gross. A deposit releases what is
+    ///      still reserved of the gross into the holding and reserves the net as a payout; a redemption burns the
+    ///      retained shares from the escrow and returns the net as shares. That the bucket records only the net is
+    ///      `_recordCancel`'s: the claimable views cannot bound it, since a cancel's fold can also surface a slice an
+    ///      earlier settlement left pending.
+    function _checkRetained(Req memory r, uint128 gross, uint128 net, Retained memory b) internal {
+        Retained memory a = _retained(r);
+        eq(a.outstanding, b.outstanding - gross, "a retained cancel moved the order by other than its gross");
+        if (r.isDeposit) {
+            uint128 release = gross < b.requestReserved ? gross : b.requestReserved;
+            eq(
+                a.requestReserved,
+                b.requestReserved - release,
+                "a retained cancel released other than its reserved gross"
+            );
+            eq(a.redeemReserved, b.redeemReserved + net, "a retained deposit cancel reserved other than its net");
+            eq(a.supply, b.supply, "a retained deposit cancel moved the supply");
+            t(
+                a.accounted - b.accounted == int256(uint256(release)) - int256(uint256(net)),
+                "a retained deposit cancel booked other than the released gross less the net"
+            );
+        } else {
+            eq(a.supply, b.supply - (gross - net), "a retained redeem cancel burned other than its retained shares");
+            eq(
+                a.escrowShares,
+                b.escrowShares - (gross - net),
+                "a retained redeem cancel took other than its retained shares"
+            );
+            eq(a.redeemReserved, b.redeemReserved, "a retained redeem cancel moved the payout reservation");
+        }
     }
 
     function _recordCancel(
         Req memory r,
         uint128 gross,
+        uint128 net,
         Bucket memory settledBefore,
         uint256[2] memory claimableBefore,
         uint256[6] memory actorsBefore
@@ -183,12 +276,12 @@ abstract contract HubTargets is BaseTargetFunctions, Properties {
         ghost_assetsOwed[
             vault
         ] += _nonNegativeDelta(assetsAfter, claimableBefore[1], "a cancel lowered the claimable assets");
-        // No cancellation fee: the bucket retires exactly the gross, all of it refundable (a retired bucket reads empty)
+        // The bucket retires exactly the gross and records the net as refundable (a retired bucket reads empty)
         Bucket memory settledAfter = vaults[r.vault].bucket(uint96(r.requestId));
         if (settledAfter.total != 0) {
-            uint256 net =
+            uint256 recorded =
                 _nonNegativeDelta(settledAfter.cancelledNet, settledBefore.cancelledNet, "a cancel lowered net");
-            eq(net, gross, "a cancel recorded other than the gross as refundable");
+            eq(recorded, net, "a cancel recorded other than its net as refundable");
         }
     }
 

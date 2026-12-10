@@ -13,13 +13,16 @@ import {ISpoke} from "../../src/core/spoke/interfaces/ISpoke.sol";
 import {ShareClassId} from "../../src/core/types/ShareClassId.sol";
 import {VaultUpdateKind, ManagerKind} from "../../src/core/messaging/libraries/MessageLib.sol";
 
+import {HookPolicies} from "../../src/token/hooks/HookPolicies.sol";
+import {ShareTokenHook} from "../../src/token/hooks/ShareTokenHook.sol";
+
 import {IVaultErrors} from "../../src/vaults/interfaces/IAsyncVault.sol";
 import {ISpokeOracle} from "../../src/vaults/oracles/interfaces/IVaultOracle.sol";
 import {IReserveInstantPolicy} from "../../src/vaults/policies/interfaces/IVaultPlugins.sol";
 import {IVaultLiquidityRoute} from "../../src/vaults/liquidity/interfaces/IVaultLiquidityRoute.sol";
 
 import {USD_ID} from "../../src/deployment/Currencies.sol";
-import {RoleCheck, IRoleHook} from "../../src/token/interfaces/IRoleHook.sol";
+import {Role, RoleCheck, IRoleHook} from "../../src/token/interfaces/IRoleHook.sol";
 import {HookData, ITransferHook} from "../../src/token/interfaces/ITransferHook.sol";
 
 /// @dev Looks like a 1:1 vault on its pool's share token to every view the route reads, but `share()`
@@ -157,6 +160,46 @@ contract FakeVaultFactory {
 
     function newVault(PoolId, ShareClassId, address, uint256, address, bytes calldata) external view returns (address) {
         return vault;
+    }
+}
+
+/// @dev Bounds a payout from both sides: the ceiling through `maxAllowed`, the floor in `checkRole`.
+contract PayoutBandHook is ShareTokenHook {
+    uint128 public immutable minPayout;
+    uint128 public immutable maxPayout;
+
+    constructor(ShareTokenHook base, uint128 minPayout_, uint128 maxPayout_)
+        ShareTokenHook(
+            address(base.root()),
+            base.envoy(),
+            address(base.spokeRegistry()),
+            address(base.spoke()),
+            base.crosschainSource(),
+            msg.sender,
+            address(base.escrowProvider()),
+            HookPolicies.freezeOnly()
+        )
+    {
+        minPayout = minPayout_;
+        maxPayout = maxPayout_;
+    }
+
+    function checkRole(address token, RoleCheck calldata check) public view override returns (bool) {
+        return super.checkRole(token, check)
+            && (check.role != Role.Payout || (check.assets >= minPayout && check.assets <= maxPayout));
+    }
+
+    function maxAllowed(address, RoleCheck[] calldata checks)
+        external
+        view
+        override
+        returns (uint256 maxAssets, uint256 maxShares)
+    {
+        maxAssets = type(uint256).max;
+        maxShares = type(uint256).max;
+        for (uint256 i; i < checks.length; i++) {
+            if (checks[i].role == Role.Payout) maxAssets = maxPayout;
+        }
     }
 }
 
@@ -590,5 +633,63 @@ contract FundOfFundsRegressionTest is FundOfFundsBasinTest {
         vm.prank(INVESTOR_A);
         topVault.redeem(1e18, INVESTOR_A);
         assertEq(s.usdc.balanceOf(address(basin)), VENUE - 1e6, "an exit draws only its own shortfall");
+    }
+
+    /// @dev An instant deposit raises the escrow's total without a reservation, so its cash covers the over-reservation
+    ///      and the exit of its shares is drawn from jTRSY instead.
+    function testADepositCoveringTheOverReservationLetsTheNextExitSellThePosition() public {
+        _setUpChain();
+        uint128 over = 300e6;
+        address trader = makeAddr("trader");
+
+        vm.prank(BSM);
+        s.spoke.reserve(topPool, topSc, address(s.usdc), 0, over, BSM, bytes32("ahead"));
+        assertEq(topVault.maxWithdraw(INVESTOR_A), 0, "over-reserved, the route adds nothing");
+
+        vm.prank(ERC20_DEPLOYER);
+        s.usdc.mint(trader, over);
+        vm.startPrank(trader);
+        s.usdc.approve(address(topVault), over);
+        uint256 shares = topVault.deposit(over, trader);
+        vm.stopPrank();
+        assertGt(topVault.maxWithdraw(trader), 0, "the deposit reopened the route");
+
+        uint256 position = jtrsy.balanceOf(topVault.escrow());
+        vm.prank(trader);
+        assertEq(topVault.redeem(shares, trader), over, "at no spread the round trip costs the trader nothing");
+        assertEq(
+            position - jtrsy.balanceOf(topVault.escrow()), uint256(over) * 1e12, "and the route sold that much jTRSY"
+        );
+    }
+
+    /// @dev With an exit fee, the vault sizes shares for the payout cap without the fee's gross-up, so it asks the hook
+    ///      about a payout below the band's floor.
+    function testAPayoutBandWithAnExitFeeReadsAsNoRouteCapacity() public {
+        _setUpChain();
+        uint128 cap = 200e6;
+        PayoutBandHook band = new PayoutBandHook(s.freezeOnlyHook, 199e6, cap);
+        vm.startPrank(FM);
+        _setHook(s, address(band));
+        vm.stopPrank();
+
+        _jtrsyExitFee(0);
+        assertEq(jtrsyVault.withdrawCapacity(address(vaultRoute)), cap, "without a fee the band admits the cap");
+
+        _jtrsyExitFee(100);
+        assertEq(jtrsyVault.withdrawCapacity(address(vaultRoute)), 0, "with a fee jTRSY reads none");
+        assertEq(vaultRoute.available(address(topVault)), 0, "so the route offers none");
+        assertEq(topVault.maxWithdraw(INVESTOR_A), 0);
+        vm.prank(INVESTOR_A);
+        vm.expectRevert(IVaultErrors.ExceedsRedeemLimits.selector);
+        topVault.withdraw(cap, INVESTOR_A);
+    }
+
+    function _jtrsyExitFee(uint16 bps) internal {
+        bytes memory terms = abi.encode(makeAddr("feeRecipient"), uint16(0), bps, true, false, false, 10 * DEPOSIT);
+        _managerCall(
+            POOL_A,
+            address(s.reserveInstantPolicy),
+            abi.encode(IReserveInstantPolicy.ConfigKind.Terms, address(jtrsyVault), terms)
+        );
     }
 }

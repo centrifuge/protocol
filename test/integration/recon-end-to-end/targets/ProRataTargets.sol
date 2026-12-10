@@ -107,6 +107,90 @@ abstract contract ProRataTargets is MultiRequestTargets {
         return true;
     }
 
+    /// @dev The most transfers a ping-pong makes, each after a part settlement: the gas a call may spend caps it.
+    uint256 internal constant PING_PONG_ROUNDS = 2;
+
+    /// @dev Two contributors of a window pass their whole position back and forth (ERC-8161) between part fills and part
+    ///      cancellations, while a third holds still. A transfer folds the sender first and the recipient takes the sum
+    ///      of both snapshots, so however the folds and transfers interleave, the pair is credited exactly the slice of
+    ///      its summed contribution, and the third exactly its own slice: moving a position never mints a floor twice.
+    ///      Judged on the views once all three folded; the claims are left to the claim handlers, for the gas.
+    function adv_transferPingPong(
+        uint256 actorSeed,
+        uint256 vaultSeed,
+        uint256 amountSeed,
+        uint256 fillSeed,
+        bool isDeposit
+    ) public updateGhosts(OpType.MANAGER) {
+        Shared memory s;
+        s.seed = fillSeed;
+        s.isDeposit = isDeposit;
+        // `| 8` makes `_sharedOpen` want three contributors: the pair, then the one holding still
+        if (!_sharedOpen(s, actorSeed % 2 ** 128, vaultSeed, amountSeed | 8) || s.n != 3) return;
+        uint256 rounds = 1 + fillSeed % PING_PONG_ROUNDS;
+        for (uint256 k; k < rounds; k++) {
+            if (!_pingPongSettle(s, k)) return;
+            (address from, address to) = k % 2 == 0 ? (s.who[0], s.who[1]) : (s.who[1], s.who[0]);
+            if (!_pingPong(s, from, to)) return;
+        }
+        uint256 rest = s.total - s.filled - s.cancelled;
+        if (rest != 0 && !_sharedFill(s, rest)) return;
+        for (uint256 i; i < s.n; i++) {
+            if (s.vault.contribution(s.localId, s.who[i]).amount != 0) _foldOne(s.v, s.localId, s.who[i]);
+        }
+        _pingPongCredits(s);
+        _ok("adv_transferPingPong");
+    }
+
+    /// @dev A part fill, or for one seed in three a part cancellation, leaving at least the dust outstanding.
+    function _pingPongSettle(Shared memory s, uint256 k) internal returns (bool) {
+        uint256 dust = _dust(s.isDeposit);
+        uint256 left = s.total - s.filled - s.cancelled;
+        if (left < 2 * dust) return true;
+        uint256 part = between(uint256(keccak256(abi.encode(s.seed, k))), dust, left - dust);
+        return (s.seed >> (8 + k)) % 3 == 0 ? _sharedCancel(s, part) : _sharedFill(s, part);
+    }
+
+    function _pingPong(Shared memory s, address from, address to) internal returns (bool) {
+        bytes memory data = s.isDeposit
+            ? abi.encodeCall(s.vault.transferDepositRequest, (s.requestId, from, to))
+            : abi.encodeCall(s.vault.transferRedeemRequest, (s.requestId, from, to));
+        uint256[10] memory before = _beforeFold(s.v);
+        // The merge floors the sum once, which can surface a unit per side more than the two floors the bound counted
+        before[2] += 1;
+        before[3] += 1;
+        (bool success,) = _callAs(from, address(s.vault), data);
+        if (!success) return false;
+        _noteSurfaced(s.v, before);
+        return true;
+    }
+
+    function _pingPongCredits(Shared memory s) internal {
+        uint256[2] memory pair;
+        for (uint256 i; i < 2; i++) {
+            pair[0] += s.isDeposit ? s.vault.claimableMint(s.who[i]) : s.vault.claimableWithdraw(s.who[i]);
+            pair[1] += s.isDeposit ? s.vault.claimableWithdraw(s.who[i]) : s.vault.claimableMint(s.who[i]);
+        }
+        uint256 together = s.amount[0] + s.amount[1];
+        eq(pair[0], s.output * together / s.total, "a position passed back and forth was credited other than its slice");
+        eq(
+            pair[1],
+            s.cancelled * together / s.total,
+            "a position passed back and forth was refunded other than its slice"
+        );
+        address still = s.who[2];
+        eq(
+            s.isDeposit ? s.vault.claimableMint(still) : s.vault.claimableWithdraw(still),
+            _slice(s, s.output, 2),
+            "a transfer between two others moved a contributor's credit"
+        );
+        eq(
+            s.isDeposit ? s.vault.claimableWithdraw(still) : s.vault.claimableMint(still),
+            _slice(s, s.cancelled, 2),
+            "a transfer between two others moved a contributor's refund"
+        );
+    }
+
     //----------------------------------------------------------------------------------------------
     // Requests
     //----------------------------------------------------------------------------------------------

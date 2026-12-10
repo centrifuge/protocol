@@ -64,7 +64,7 @@ src/
 │       ├── FlashLoanHelper.sol # Aave V3 flash loan bridge for OnchainPM
 │       └── guards/             # bookend contracts that check state after a weiroll script
 ├── vaults/
-│   ├── Vault.sol               # one flat contract: ~38.5 KiB runtime, so it needs EIP-7907; launched only where `network.vaults` is set
+│   ├── Vault.sol               # one flat contract: ~49.5 KiB runtime, so it needs EIP-7907; launched only where `network.vaults` is set
 │   ├── VaultRouter.sol         # investor entrypoint: multicall of approvals, requests, claims, cross-chain transfers; Root-endorsed to hold shares mid-batch
 │   ├── hub/                    # hub-side request managers, deployed on every chain
 │   │   ├── OrderBook.sol       # the order engine the hub settles vault requests through

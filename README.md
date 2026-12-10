@@ -60,10 +60,13 @@ cd protocol
 ```
 
 #### Testing
-To build and run all tests locally:
+To build and run all tests locally, build the `via_ir` contracts once first, since the integration tests load them:
 ```sh
+FOUNDRY_PROFILE=ir forge build
 forge test
 ```
+
+A proof of concept against the vaults builds on `EndToEndFlows` in `test/integration/EndToEnd.t.sol` for the full stack, or on `VaultTest` in `test/vaults/Vault.t.sol` for one vault over mocks.
 
 ## License
 The primary license is the [Business Source License 1.1](https://github.com/centrifuge/protocol/blob/main/LICENSE), with the following exceptions licensed under GPL (as indicated in their SPDX headers):

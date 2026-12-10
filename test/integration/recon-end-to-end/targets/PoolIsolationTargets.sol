@@ -248,6 +248,8 @@ abstract contract PoolIsolationTargets is BaseTargetFunctions, Properties {
         _authorize(pool, data);
         vm.deal(caller, 1 ether);
         (success,) = _callAs(caller, address(hub), data);
+        // A call authenticated as pool A that went through is pool A configuring its own vaults
+        if (success && pool.raw() == poolA.raw()) configByManager = true;
     }
 
     function _managerPayload(uint256 variant, address victim, ShareClassId victimSc, address own)

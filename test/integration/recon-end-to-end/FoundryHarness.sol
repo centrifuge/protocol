@@ -70,6 +70,11 @@ abstract contract FoundryHarness is Test, TargetFunctions {
         property_vaultIdentityAndInterfaces();
         property_conversionsAreConsistent();
         property_previewsRoundAgainstTheCaller();
+        property_conversionsAnchorToTheRegistry();
+        property_instantFeeIsOnTheGross();
+        property_bucketsAreTheirContributions();
+        property_windowsFollowTheirLifecycle();
+        property_routesRestEmpty();
         property_noDrawWithoutConsent();
         property_maxViewsAnswerEveryone();
         property_maxRedeemIsRedeemable();
@@ -135,6 +140,24 @@ abstract contract FoundryHarness is Test, TargetFunctions {
         vm.assume(p);
     }
 
+    /// @dev `extraGasLimit`, the router's mapping after `wards`.
+    uint256 internal constant ROUTER_GAS_LIMIT_SLOT = 1;
+
+    function _recordWrites() internal override {
+        vm.record();
+    }
+
+    /// @dev The request router keeps no state of its own but a pool's extra gas limit, which only the pool's manager
+    ///      call sets: no request, flush, settlement or any other call writes another slot of it.
+    function _checkRouterWrites() internal override {
+        (, bytes32[] memory writes) = vm.accesses(address(vaultRouter));
+        for (uint256 i; i < writes.length; i++) {
+            bool gasLimit = writes[i] == keccak256(abi.encode(poolA, ROUTER_GAS_LIMIT_SLOT))
+                || writes[i] == keccak256(abi.encode(poolC, ROUTER_GAS_LIMIT_SLOT));
+            t(configByManager && gasLimit, "the request router wrote storage outside a manager call's gas limit");
+        }
+    }
+
     function _fail(string memory reason, uint256 a, uint256 b) internal {
         failures.push(string(abi.encodePacked(reason, " (", vm.toString(a), ", ", vm.toString(b), ")")));
     }
@@ -151,8 +174,11 @@ abstract contract FoundryHarness is Test, TargetFunctions {
     ///      the listed selectors, so a repeat weights the pick. A claim needs a request, a settlement and
     ///      a claim by the same controller to line up, which a uniform pick over 48 handlers rarely does.
     function _handlers() internal pure returns (bytes4[] memory selectors) {
-        bytes4[86] memory once = [
+        bytes4[89] memory once = [
             this.keeper_flushNoticeWindows.selector,
+            this.hub_cancelRetained.selector,
+            this.route_donate.selector,
+            this.router_claimFor.selector,
             this.rebate_setRate.selector,
             this.hub_lapseMember.selector,
             this.hub_setSponsors.selector,
@@ -287,7 +313,7 @@ abstract contract FoundryHarness is Test, TargetFunctions {
             this.vault_donate.selector,
             this.vault_extremeAmounts.selector
         ];
-        bytes4[31] memory gaps = [
+        bytes4[34] memory gaps = [
             this.subsidy_withdraw.selector,
             this.nav_updateAssets.selector,
             this.nav_updateShares.selector,
@@ -312,13 +338,16 @@ abstract contract FoundryHarness is Test, TargetFunctions {
             this.basin_repayUnbooked.selector,
             this.basin_setLine.selector,
             this.hook_cappedInstantDeposit.selector,
+            this.hook_cappedInstantExit.selector,
+            this.basin_withdrawUndrawn.selector,
             this.vault_strangerCannotMoveRequest.selector,
             this.vault_unlinkedRefusesRequests.selector,
             this.flow_claimFoldsTheHorizon.selector,
             this.vault_lapsedClaimsWhatMaxOffers.selector,
             this.flow_evictedNeedsFoldRequest.selector,
             this.flow_giftIntoFullHorizon.selector,
-            this.vault_instantWhilePending.selector
+            this.vault_instantWhilePending.selector,
+            this.flow_crossLaneRoundTrip.selector
         ];
         bytes4[4] memory multi = [
             this.flow_manyRequests.selector,
@@ -326,7 +355,8 @@ abstract contract FoundryHarness is Test, TargetFunctions {
             this.flow_manyRequestsAcrossPrice.selector,
             this.flow_manyRequestsAcrossPrice.selector
         ];
-        bytes4[4] memory prorata = [
+        bytes4[5] memory prorata = [
+            this.adv_transferPingPong.selector,
             this.flow_sharedProRata.selector,
             this.flow_sharedProRata.selector,
             this.flow_sharedProRataAcrossPrice.selector,

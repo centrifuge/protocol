@@ -20,6 +20,7 @@ import {IEscrow} from "../../../../src/core/spoke/interfaces/IEscrow.sol";
 
 import {BucketReference} from "../../../vaults/BucketReference.sol";
 
+import {IReserveInstantPolicy} from "../../../../src/vaults/policies/interfaces/IVaultPlugins.sol";
 import {IAsyncVault, IVaultErrors, Bucket, REASON_REDEEM} from "../../../../src/vaults/interfaces/IAsyncVault.sol";
 
 import {OpType} from "../BeforeAfter.sol";
@@ -60,9 +61,31 @@ abstract contract Properties is
         eq(
             shareC.totalSupply(),
             shareC.balanceOf(address(_escrow(poolA))) + shareC.balanceOf(address(_escrow(poolC)))
-                + shareC.balanceOf(BSM) + shareC.balanceOf(AUX_MANAGER),
+                + shareC.balanceOf(BSM) + shareC.balanceOf(AUX_MANAGER) + shareC.balanceOf(address(vaultRoute)),
             "pool C supply outside its holders"
         );
+    }
+
+    /// @dev The routes hold nothing of their own between calls: no liability token, no allowance left to the
+    ///      underlying, and of USDC and pool C shares exactly what was donated to them, which no draw spends or sweeps.
+    function property_routesRestEmpty() public {
+        eq(
+            accountingToken.balanceOf(address(basinRoute), _basinLiabilityTokenId()),
+            0,
+            "the basin route kept liability"
+        );
+        eq(shareC.allowance(address(vaultRoute), address(vaultC)), 0, "the vault route left an allowance to pool C");
+        eq(
+            usdc.balanceOf(address(vaultRoute)),
+            ghost_routeDonatedAssets[address(vaultRoute)],
+            "the vault route's USDC is not what was donated"
+        );
+        eq(
+            usdc.balanceOf(address(basinRoute)),
+            ghost_routeDonatedAssets[address(basinRoute)],
+            "the basin route's USDC is not what was donated"
+        );
+        eq(shareC.balanceOf(address(vaultRoute)), ghost_routeDonatedShares, "the vault route's shares are not donated");
     }
 
     /// @dev A share class with supply always resolves to its token, so supply is never orphaned.
@@ -104,7 +127,8 @@ abstract contract Properties is
             + usdc.balanceOf(address(_escrow(poolC))) + usdc.balanceOf(BSM) + usdc.balanceOf(INVESTOR_B)
             + usdc.balanceOf(address(_escrow(poolD))) + usdc.balanceOf(INVESTOR_D) + usdc.balanceOf(address(basin))
             + usdc.balanceOf(LP) + usdc.balanceOf(FEE_RECIPIENT) + usdc.balanceOf(AUX_MANAGER)
-            + usdc.balanceOf(OUTSIDER) + usdc.balanceOf(REBATER);
+            + usdc.balanceOf(OUTSIDER) + usdc.balanceOf(REBATER) + usdc.balanceOf(address(vaultRoute))
+            + usdc.balanceOf(address(basinRoute));
         for (uint256 i; i < actors.length; i++) {
             sum += usdc.balanceOf(actors[i]);
         }
@@ -232,6 +256,63 @@ abstract contract Properties is
                 eq(holdings.value(poolA, scA, assets[i]), 0, "zero-amount holding carries value");
             }
         }
+    }
+
+    /// @dev Pool A's configuration on the shared vault singletons: the fee, the observer and the observer's gas, the
+    ///      oracle's pausers, and for the two instant vaults the policy terms and lists, the routes, the consent and the
+    ///      basin line. The oracle's pause is left to its own checks, since a pauser may pause directly.
+    function _configPrint() internal view returns (bytes32 acc) {
+        acc = _read(acc, address(feeRequestManager), abi.encodeCall(feeRequestManager.feeBps, (poolA, usdcId)));
+        acc = _read(acc, address(orderBook), abi.encodeCall(orderBook.observer, (poolA)));
+        acc = _read(acc, address(vaultRouter), abi.encodeCall(vaultRouter.extraGasLimit, (poolA)));
+        address[3] memory pausers = [AUX_MANAGER, BSM, OUTSIDER];
+        for (uint256 i; i < pausers.length; i++) {
+            acc = _read(acc, address(spokeOracle), abi.encodeCall(spokeOracle.isPauser, (poolA, pausers[i])));
+        }
+        for (uint256 v = 2; v < 4; v++) {
+            address vault = address(vaults[v]);
+            acc = _read(acc, address(reserveInstantPolicy), abi.encodeCall(reserveInstantPolicy.config, (vault)));
+            acc = _read(acc, address(vaultRoute), abi.encodeCall(vaultRoute.routes, (vault)));
+            acc = _read(acc, address(vaultRoute), abi.encodeCall(vaultRoute.isConsented, (address(vaultC), vault)));
+            acc = _read(acc, address(basinRoute), abi.encodeCall(basinRoute.limit, (vault)));
+            acc = _read(acc, address(basinRoute), abi.encodeCall(basinRoute.credit, (vault)));
+            for (uint256 a; a < actors.length; a++) {
+                for (
+                    uint8 k = uint8(IReserveInstantPolicy.ConfigKind.Depositor);
+                    k <= uint8(IReserveInstantPolicy.ConfigKind.Sponsor);
+                    k++
+                ) {
+                    acc = _read(
+                        acc,
+                        address(reserveInstantPolicy),
+                        abi.encodeCall(
+                            reserveInstantPolicy.isAllowed, (vault, IReserveInstantPolicy.ConfigKind(k), actors[a])
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    /// @dev Pool A's configuration changes only through its manager (or the basin LP's own credit), never as a side
+    ///      effect of an investor, keeper or other pool's call. The flag stays up until a call ends, so a configuration
+    ///      handler outside `updateGhosts` is excused on the next call.
+    function _checkConfigFixed() internal override {
+        // Every call reads it, and a Foundry test that chains many handlers in one transaction never frees memory, so
+        // the encodings are dropped once hashed
+        uint256 free;
+        assembly ("memory-safe") {
+            free := mload(0x40)
+        }
+        bytes32 print = _configPrint();
+        assembly ("memory-safe") {
+            mstore(0x40, free)
+        }
+        if (_configLast != bytes32(0) && !configByManager) {
+            t(print == _configLast, "pool A's configuration changed outside its manager");
+        }
+        _configLast = print;
+        configByManager = false;
     }
 
     /// @dev What one operation may change, judged on its own before and after snapshots.

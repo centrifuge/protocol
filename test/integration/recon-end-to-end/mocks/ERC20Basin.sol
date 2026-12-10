@@ -6,7 +6,8 @@ import {ERC20} from "../../../../src/misc/ERC20.sol";
 import {IGroveBasinLike} from "../../../../src/vaults/liquidity/interfaces/IBasinLiquidityRoute.sol";
 
 /// @dev Stands in for the Grove basin with a real token balance. What it advertises and what it can pay
-///      are set separately, so the fuzzer can make a quote the venue then fails to honour.
+///      are set separately, so the fuzzer can make a quote the venue then fails to honour. A payout lowers the
+///      quote by what it paid, as a venue quoting its own liquidity does.
 contract ERC20Basin is IGroveBasinLike {
     bytes32 public constant LIQUIDITY_PROVIDER_ROLE = keccak256("LIQUIDITY_PROVIDER_ROLE");
 
@@ -40,6 +41,7 @@ contract ERC20Basin is IGroveBasinLike {
         require(lpAssetAllowed[msg.sender][asset_], "withdraw not allowed");
         uint256 balance = asset.balanceOf(address(this));
         paid = balance < max ? balance : max;
+        advertised -= paid < advertised ? paid : advertised;
         asset.transfer(receiver, paid);
     }
 }

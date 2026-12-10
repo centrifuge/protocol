@@ -315,6 +315,7 @@ abstract contract VaultGapTargets is GapTargets {
                 poolA, address(basinRoute), abi.encode(IBasinLiquidityRoute.ConfigKind.Limit, vault, abi.encode(line))
             );
         } else {
+            configByManager = true;
             vm.prank(LP);
             basinRoute.setCredit(vault, line);
         }
@@ -324,6 +325,32 @@ abstract contract VaultGapTargets is GapTargets {
         uint256 owed = basinRoute.receivable(address(vault));
         lte(basinRoute.available(vault), bound > owed ? bound - owed : 0, "the route offers past its line");
         _ok("basin_setLine");
+    }
+
+    /// @dev The provider takes undrawn liquidity back from the venue through the route: it is paid what it asked, up
+    ///      to what the venue holds, and the vault's line and what it owes stay where they were. The venue then
+    ///      advertises no more than it still holds, so later draws are not all the unhonoured-quote case.
+    function basin_withdrawUndrawn(uint256 amount) public updateGhosts(OpType.MANAGER) {
+        address vault = address(vaults[3]);
+        uint256 held = usdc.balanceOf(address(basin));
+        if (held == 0) return;
+        uint256 assets = between(amount, 1, held);
+        uint256[3] memory line =
+            [uint256(basinRoute.limit(vault)), basinRoute.credit(vault), basinRoute.receivable(vault)];
+        uint256 providerBefore = usdc.balanceOf(LP);
+
+        vm.prank(LP);
+        try basinRoute.withdrawLiquidity(address(usdc), assets) {
+            eq(usdc.balanceOf(LP) - providerBefore, assets, "the provider was not paid what it withdrew");
+            eq(usdc.balanceOf(address(basin)), held - assets, "the venue paid out another amount");
+            eq(basinRoute.limit(vault), line[0], "a withdrawal moved the vault's limit");
+            eq(basinRoute.credit(vault), line[1], "a withdrawal moved the vault's credit");
+            eq(basinRoute.receivable(vault), line[2], "a withdrawal moved what the vault owes");
+            if (basin.advertised() > held - assets) basin.advertise(held - assets);
+            _ok("basin_withdrawUndrawn");
+        } catch {
+            t(false, "the provider's withdrawal of undrawn liquidity was refused");
+        }
     }
 
     //----------------------------------------------------------------------------------------------
@@ -359,6 +386,37 @@ abstract contract VaultGapTargets is GapTargets {
         }
         _setShareHook(hook);
         _ok("hook_cappedInstantDeposit");
+    }
+
+    /// @dev Share A's hook swapped for one call to a hook that caps the shares of each exit, set between one share and
+    ///      one short of the holding: `maxRedeem` stays within the cap, and redeeming all of it goes through. An upper
+    ///      bound only, since a vault may offer less than the hook would admit.
+    function hook_cappedInstantExit(uint256 actorSeed, bool basinVault, uint256 capSeed)
+        public
+        updateGhosts(OpType.USER)
+    {
+        IAsyncVault vault = vaults[basinVault ? 3 : 2];
+        if (!_oracleValid()) return;
+        address actor = _instantActor(actorSeed, vault, false);
+        if (frozen[actor] || !_healthy(vault, actor) || _inAsync(vault, actor, false)) return;
+        uint256 held = shareA.balanceOf(actor);
+        if (held < 2 || vault.maxRedeem(actor) == 0) return;
+
+        uint256 cap = between(capSeed, 1, held - 1);
+        address hook = shareA.hook();
+        _setShareHook(address(new CappedShareTokenHook(freezeOnly, type(uint256).max, cap, true)));
+
+        uint256 redeemable = vault.maxRedeem(actor);
+        lte(redeemable, cap, "maxRedeem past the hook's exit cap");
+        if (redeemable != 0) {
+            bool misquoted = _venueMisquotes(vault);
+            t(
+                _instant(vault, actor, redeemable, false, false) || misquoted,
+                "a redemption of maxRedeem under the hook's cap was refused"
+            );
+        }
+        _setShareHook(hook);
+        _ok("hook_cappedInstantExit");
     }
 
     function _setShareHook(address hook) internal {

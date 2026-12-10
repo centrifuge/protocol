@@ -6,7 +6,11 @@ import {ClaimLedgerProperties} from "./ClaimLedgerProperties.sol";
 import {D18} from "../../../../src/misc/types/D18.sol";
 import {MathLib} from "../../../../src/misc/libraries/MathLib.sol";
 
-import {IAsyncVault} from "../../../../src/vaults/interfaces/IAsyncVault.sol";
+import {RequestId} from "../../../../src/core/types/RequestId.sol";
+
+import {BucketReference} from "../../../vaults/BucketReference.sol";
+
+import {IAsyncVault, Bucket, Contribution} from "../../../../src/vaults/interfaces/IAsyncVault.sol";
 
 import {vm} from "@chimera/Hevm.sol";
 
@@ -22,6 +26,8 @@ abstract contract InstantLaneProperties is ClaimLedgerProperties {
     /// @dev How many actions were judged on their siblings' ledgers, and how many trades on a bystander's value.
     uint256 internal ghost_siblingChecks;
     uint256 internal ghost_dilutionChecks;
+    /// @dev Instant trades judged while the caller held a stake on the acting vault, which its horizon fold may move.
+    uint256 internal ghost_instantStakesJudged;
 
     struct Bystander {
         address who;
@@ -213,6 +219,88 @@ abstract contract InstantLaneProperties is ClaimLedgerProperties {
             IAsyncVault vault = vaults[ids[i].vault];
             h[ids[i].vault] = keccak256(abi.encode(h[ids[i].vault], localId, vault.bucket(localId)));
         }
+    }
+
+    //----------------------------------------------------------------------------------------------
+    // The instant lane leaves the async state alone
+    //----------------------------------------------------------------------------------------------
+
+    function _asyncBegin(IAsyncVault vault, address caller) internal view returns (AsyncPrint memory p) {
+        uint256 v = _vaultPosition(vault);
+        if (rehearsing || v == vaults.length) return p;
+        p.on = true;
+        uint256 n;
+        for (uint256 i; i < reqs.length; i++) {
+            if (reqs[i].vault == v && vault.contribution(uint96(reqs[i].requestId), caller).amount != 0) n++;
+        }
+        p.mine = new uint96[](n);
+        p.buckets = new Bucket[](n);
+        p.stakes = new Contribution[](n);
+        n = 0;
+        for (uint256 i; i < reqs.length; i++) {
+            if (reqs[i].vault != v) continue;
+            uint96 localId = uint96(reqs[i].requestId);
+            Contribution memory c = vault.contribution(localId, caller);
+            if (c.amount == 0) continue;
+            p.mine[n] = localId;
+            p.buckets[n] = vault.bucket(localId);
+            p.stakes[n++] = c;
+        }
+        p.others = _asyncOthers(vault, v, p.mine);
+    }
+
+    /// @dev A 2-argument call served instantly creates, settles and cancels no request: no hub order moves, no bucket
+    ///      the caller has no stake in changes, and the caller's own change only as its horizon fold moves them.
+    ///      A fold that retires a bucket or closes a stake needs a spent stake on an instant vault with batched buckets,
+    ///      which this setup has none of: a per-request bucket folds as it settles.
+    function _asyncUntouched(AsyncPrint memory p, IAsyncVault vault, address caller) internal {
+        if (!p.on) return;
+        t(
+            _asyncOthers(vault, _vaultPosition(vault), p.mine) == p.others,
+            "an instant trade moved a hub order or a bucket the caller has no stake in"
+        );
+        if (p.mine.length != 0) ghost_instantStakesJudged++;
+        for (uint256 i; i < p.mine.length; i++) {
+            Bucket memory before = p.buckets[i];
+            Bucket memory after_ = vault.bucket(p.mine[i]);
+            Contribution memory was = p.stakes[i];
+            Contribution memory c = vault.contribution(p.mine[i], caller);
+            bool spent = BucketReference.outstanding(before) == 0;
+            if (after_.total == 0) {
+                t(spent && before.total == was.amount, "an instant trade retired a bucket its fold could not");
+            } else {
+                t(keccak256(abi.encode(after_)) == keccak256(abi.encode(before)), "an instant trade moved a bucket");
+            }
+            if (c.amount == 0) {
+                t(spent, "an instant trade closed a stake with something outstanding");
+            } else if (keccak256(abi.encode(c)) != keccak256(abi.encode(was))) {
+                t(
+                    c.amount == was.amount && c.foldedSettlements == before.settlements,
+                    "an instant trade moved a stake other than by folding it"
+                );
+            }
+        }
+    }
+
+    function _asyncOthers(IAsyncVault vault, uint256 v, uint96[] memory mine) internal view returns (bytes32 h) {
+        for (uint256 i; i < reqs.length; i++) {
+            if (reqs[i].vault != v) continue;
+            uint96 localId = uint96(reqs[i].requestId);
+            RequestId rid = RequestId.wrap(reqs[i].requestId);
+            uint128 order = reqs[i].isDeposit
+                ? orderBook.depositOrders(poolA, scA, usdcId, rid)
+                : orderBook.redeemOrders(poolA, scA, usdcId, rid);
+            h = _isMine(mine, localId)
+                ? keccak256(abi.encode(h, localId, order))
+                : keccak256(abi.encode(h, localId, order, vault.bucket(localId)));
+        }
+    }
+
+    function _isMine(uint96[] memory mine, uint96 localId) internal pure returns (bool) {
+        for (uint256 i; i < mine.length; i++) {
+            if (mine[i] == localId) return true;
+        }
+        return false;
     }
 
     /// @dev The position of `vault` among pool A's vaults, or their count for any other.
